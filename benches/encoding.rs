@@ -1,5 +1,7 @@
+use std::hint::black_box;
+
 use bacnet_rs::encoding::tag::ApplicationTagNumber;
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
 
 fn encode_benchmark(c: &mut Criterion) {
     c.bench_function("encode_application_tag", |b| {
