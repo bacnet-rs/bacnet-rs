@@ -1645,6 +1645,23 @@ impl PropertyResult {
 
         total_consumed += decode_closing_tag(&bytes[total_consumed..], opened)?;
 
+        // An M4-SNE10502 answers Last_Command_Time with `[4]{} [4]{NULL}`.
+        // Fold a repeated value block into the first rather than failing the
+        // rest of the reply.
+        let mut value = value;
+        while let PropertyResultValue::Value(values) = &mut value {
+            let Ok(header) = decode_opening_tag(&bytes[total_consumed..], 4) else {
+                break;
+            };
+            let start = total_consumed + header;
+            let value_end = find_constructed_value_end(bytes, start, 4)?;
+            values.extend(decode_values_for(
+                property_identifier,
+                &bytes[start..value_end],
+            )?);
+            total_consumed = value_end + decode_closing_tag(&bytes[value_end..], 4)?;
+        }
+
         Ok((
             Self {
                 property_identifier,
@@ -3575,5 +3592,24 @@ mod tests {
     #[test]
     fn two_unnamed_codes_are_not_the_same_code() {
         assert_ne!(ErrorCode::from(200), ErrorCode::from(201));
+    }
+
+    #[test]
+    fn a_repeated_value_block_is_folded_into_its_property() {
+        // Trimmed from an M4-SNE10502 reply: Last_Command_Time as `[4]{}
+        // [4]{NULL}`, then an unknown-property error for 430.
+        let data = [
+            0x0c, 0x00, 0xad, 0xd2, 0x1f, 0x1e, 0x2a, 0x01, 0xb0, 0x4e, 0x4f, 0x4e, 0x00, 0x4f,
+            0x2a, 0x01, 0xae, 0x5e, 0x91, 0x02, 0x91, 0x20, 0x5f, 0x1f,
+        ];
+
+        let response = ReadPropertyMultipleResponse::decode(&data).unwrap();
+        let results = &response.read_access_results[0].results;
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            results[0].value,
+            PropertyResultValue::Value(vec![property::PropertyValue::Null])
+        );
+        assert_eq!(results[1].value, PropertyResultValue::Error(2, 32));
     }
 }
