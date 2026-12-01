@@ -1077,11 +1077,27 @@ fn is_broadcast_target(addr: SocketAddr) -> bool {
     if_addrs::get_if_addrs()
         .map(|interfaces| {
             interfaces.iter().any(|iface| match &iface.addr {
-                if_addrs::IfAddr::V4(v4) => v4.broadcast == Some(ip),
+                if_addrs::IfAddr::V4(v4) => subnet_broadcast(v4.ip, v4.netmask) == Some(ip),
                 _ => false,
             })
         })
         .unwrap_or(false)
+}
+
+/// The subnet-directed broadcast for `ip` under `netmask`, or `None` for a
+/// /31 or /32, which have none.
+///
+/// Computed rather than read from the interface, because an address added
+/// without `brd` reports no broadcast although the kernel broadcasts to it.
+pub fn subnet_broadcast(
+    ip: core::net::Ipv4Addr,
+    netmask: core::net::Ipv4Addr,
+) -> Option<core::net::Ipv4Addr> {
+    let mask = u32::from(netmask);
+    if mask.leading_ones() >= 31 {
+        return None;
+    }
+    Some(core::net::Ipv4Addr::from(u32::from(ip) | !mask))
 }
 
 #[cfg(test)]
@@ -1305,6 +1321,23 @@ mod tests {
         assert!(!is_broadcast_target("10.161.1.211:47808".parse().unwrap()));
         // IPv6 has no broadcast.
         assert!(!is_broadcast_target("[::1]:47808".parse().unwrap()));
+    }
+
+    #[test]
+    fn subnet_broadcast_comes_from_the_netmask() {
+        use std::net::Ipv4Addr;
+        let ip = Ipv4Addr::new(10, 2, 63, 43);
+        let broadcast = |mask: [u8; 4]| subnet_broadcast(ip, Ipv4Addr::from(mask));
+        assert_eq!(
+            broadcast([255, 255, 255, 0]),
+            Some(Ipv4Addr::new(10, 2, 63, 255))
+        );
+        assert_eq!(
+            broadcast([255, 255, 0, 0]),
+            Some(Ipv4Addr::new(10, 2, 255, 255))
+        );
+        assert_eq!(broadcast([255, 255, 255, 254]), None);
+        assert_eq!(broadcast([255, 255, 255, 255]), None);
     }
 
     #[test]
