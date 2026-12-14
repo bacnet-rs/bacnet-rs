@@ -49,12 +49,13 @@ bacnet-rs = "0.4"
 ### Feature Flags
 
 - `std` (default): Standard library support with networking capabilities
-- `async` (default): Async/await support with Tokio runtime
 - `serde` (default): Serialization support for BACnet types
+- `legacy-charsets`: Decode DBCS code pages and JIS X 0208 character strings
+- `no-std`: Build without the standard library (requires `alloc`)
 
-To use without async support:
+To use on embedded targets without the standard library:
 ```toml
-bacnet-rs = { version = "0.4", default-features = false, features = ["std"] }
+bacnet-rs = { version = "0.4", default-features = false, features = ["no-std"] }
 ```
 
 ## Architecture

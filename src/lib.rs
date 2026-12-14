@@ -10,7 +10,6 @@
 //! - **Multiple Data Link Support**: BACnet/IP, Ethernet, MS/TP, and more
 //! - **Standards Compliant**: Implements ASHRAE Standard 135-2020
 //! - **No-std Compatible**: Works in embedded environments without heap allocation
-//! - **Async Support**: Optional async/await support with Tokio integration
 //! - **Comprehensive Services**: Read/Write properties, Who-Is/I-Am, object discovery, and more
 //! - **Debugging Tools**: Built-in protocol analyzers and debug formatters
 //! - **Performance Monitoring**: Statistics collection and performance metrics
@@ -80,8 +79,8 @@
 //! ## Features
 //!
 //! - `std` (default): Enable standard library support
-//! - `async` (default): Enable async/await support with Tokio
 //! - `serde` (default): Enable serialization support
+//! - `legacy-charsets`: Decode DBCS code pages and JIS X 0208 character strings
 //! - `no-std`: Disable standard library for embedded use
 //!
 //! ## License
