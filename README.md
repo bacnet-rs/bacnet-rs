@@ -43,7 +43,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-bacnet-rs = "0.3"
+bacnet-rs = "0.4"
 ```
 
 ### Feature Flags
@@ -54,7 +54,7 @@ bacnet-rs = "0.3"
 
 To use without async support:
 ```toml
-bacnet-rs = { version = "0.3", default-features = false, features = ["std"] }
+bacnet-rs = { version = "0.4", default-features = false, features = ["std"] }
 ```
 
 ## Architecture

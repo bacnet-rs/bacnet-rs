@@ -2,17 +2,72 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-14
+
+This release rebuilds the **encoding layer**: one tag implementation, and every primitive type in its own module with
+tests taken from the worked examples in ASHRAE 135-2024 Clause 20.2. It also adds full **CharacterString** charset
+support, moves time handling from `chrono` to **`jiff`**, and trims the dependency tree. Several changes are breaking;
+they are marked below.
 
 ### Added
 
-- `BacnetDateTime::now_utc()`, the UTC counterpart of `BacnetDateTime::now()` (requires the `std` feature)
+- `encoding::tag` module with `Tag`, `TagClass`, `TagValue` and `ApplicationTagNumber`: a single implementation of
+  BACnet tag encoding and decoding that the rest of the crate now uses (#75, thanks @petersimonsson)
+- `CharacterString` and `CharacterSet` in `encoding`: all six character sets from Clause 20.2.9 (UTF-8, DBCS,
+  JIS X 0208, UCS-4, UCS-2, ISO 8859-1). The raw octets are kept as received and converted on demand with `to_str` /
+  `to_string_lossy`, so a decoded string re-encodes byte for byte in its original charset (#76, thanks
+  @petersimonsson)
+- `legacy-charsets` feature (opt-in): decodes DBCS code pages and JIS X 0208 through `encoding_rs` and `oem_cp` (#76)
+- Per-type encoding modules `encoding::{integer, real, octet_string, bit_string, date_time, object_identifier}`. The
+  functions are still re-exported from `encoding`, so existing imports keep working (#79, #82, #83, #84, #85, thanks
+  @petersimonsson)
+- `encode_context_signed` / `decode_context_signed` in `encoding` (#79)
+- `BacnetDateTime::now_utc()`, the UTC counterpart of `BacnetDateTime::now()` (requires the `std` feature) (#81)
+- CI now checks the no-std build for a bare-metal target (`thumbv7em-none-eabihf`) (#78)
 
 ### Changed
 
-- Time handling moved from `chrono` 0.4 to `jiff` 1.0. `BacnetDateTime::now()` and
+- **Breaking:** the `ApplicationTag` and `BACnetTag` enums and `encode_application_tag` / `decode_application_tag` /
+  `decode_tag` were replaced by `encoding::tag::{Tag, ApplicationTagNumber}`. The crate root now re-exports
+  `ApplicationTagNumber` instead of `ApplicationTag` (#75)
+- **Breaking:** `encoding::advanced::context` was removed; use `encode_context_tag`, `decode_context_tag`,
+  `encode_opening_tag` and `encode_closing_tag` directly from `encoding` (#75)
+- **Breaking:** `decode_character_string` returns a `CharacterString` instead of a `String`, and
+  `PropertyValue::CharacterString` now holds a `CharacterString` (#76)
+- **Breaking:** `encoding::advanced::bitstring` was removed; `encode_bit_string` and `decode_bit_string` now live
+  directly in `encoding` (#83)
+- **Breaking:** `encode_date` returns `EncodingError::ValueOutOfRange` for years outside 1900-2154, except `255`
+  (unspecified). Out-of-range years used to panic or encode a wrong year (#84)
+- **Breaking:** the `async` feature was removed. It never gated any code, so nothing is lost, but
+  `features = ["async"]` no longer resolves. Default features are now `std` and `serde` (#87, thanks
+  @petersimonsson)
+- Time handling moved from `chrono` 0.4 to `jiff` 1. `BacnetDateTime::now()` and
   `UtcTimeSynchronizationRequest::now()` behave as before; the dependency is still only pulled in by the `std`
-  feature, so no-std builds are unaffected
+  feature, so no-std builds are unaffected (#81)
+- Stricter decoding: `decode_unsigned64` rejects an integer with no content octets, and `decode_double` reports a
+  truncated buffer as `BufferUnderflow` instead of `InvalidLength` (#79, #82)
+- Dependencies updated: `thiserror` 2.0, `socket2` 0.6, `if-addrs` 0.16, `jiff` 1.1, `criterion` 0.8 (#87)
+
+### Fixed
+
+- `decode_unsigned64` and `decode_signed64` panicked on an integer longer than 8 octets; they now return
+  `InvalidLength` (#79)
+- `encode_date` with an unspecified year (`255`) panicked in debug builds and encoded year 2047 in release builds.
+  This also affected `BacnetDateTime::unspecified()` (#84)
+- `WritePropertyRequest::decode` panicked with an out-of-bounds slice on a crafted content length, stopped at a nested
+  closing tag that reused context tag 3, and misread an application-tagged Boolean TRUE as one content octet (#75)
+- `decode_boolean` accepted illegal opening/closing tag bytes as a valid `false` (#75)
+- `decode_property_value` captured the whole remaining buffer for a reserved application tag instead of only that
+  tag's own bytes (#75)
+- no-std: the remaining ungated `std::` paths reported in #77 were replaced by `core::`/`alloc::` equivalents, and the
+  `no-std` feature now pulls in `libm` for the floating-point functions it needs (#78, thanks @petersimonsson)
+- CI on Rust 1.100: fixed a new `clippy::needless_range_loop` failure in `CircularBuffer::items` and the `grcov`
+  binary path for cargo's new build directory layout (#81)
+
+### Removed
+
+- Unused dependencies `tokio`, `async-trait`, `bytes`, `log`, `crc` and `hex`, and the redundant `homepage` field in
+  `Cargo.toml` (#87)
 
 ## [0.3.2] - 2026-09-01
 
