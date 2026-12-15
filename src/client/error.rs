@@ -37,7 +37,9 @@ pub enum ClientError {
     #[error("request rejected: {0}")]
     Rejected(RejectReason),
 
-    /// The remote device aborted the transaction.
+    /// The transaction was aborted. Usually the remote device sent an Abort
+    /// PDU; the client also aborts a segmented response it cannot accept, in
+    /// which case this carries the reason it sent to the device.
     #[error("transaction aborted: {0}")]
     Abort(AbortReason),
 
