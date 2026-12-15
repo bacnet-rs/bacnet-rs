@@ -15,6 +15,13 @@
 //! segmented ComplexACK (state `SEGMENTED_CONF`) and by a server for a
 //! segmented Confirmed-Request (state `SEGMENTED_REQUEST`). The rules are the
 //! same in both roles.
+//!
+//! [`SegmentSender`] implements the sending half, used by a client for a
+//! segmented Confirmed-Request (state `SEGMENTED_REQUEST`) and by a server for
+//! a segmented ComplexACK (state `SEGMENTED_RESPONSE`). Here the caller
+//! transmits the segments it is handed, passes in each SegmentACK that
+//! arrives, and calls [`SegmentSender::retry`] when `APDU_Segment_Timeout`
+//! passes without one.
 
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
@@ -25,7 +32,16 @@ use crate::service::AbortReason;
 /// Largest window size the protocol allows.
 pub const MAX_WINDOW_SIZE: u8 = 127;
 
-/// The segmentation fields and payload of one received segment.
+/// Octets of header in each segment of a segmented Confirmed-Request: PDU
+/// type and flags, max-segments/max-APDU, invoke ID, sequence number, proposed
+/// window size and service choice. The rest of the APDU carries service data.
+pub const CONFIRMED_REQUEST_SEGMENT_HEADER_LEN: usize = 6;
+
+/// Octets of header in each segment of a segmented ComplexACK: PDU type and
+/// flags, invoke ID, sequence number, proposed window size and service choice.
+pub const COMPLEX_ACK_SEGMENT_HEADER_LEN: usize = 5;
+
+/// The segmentation fields and payload of one segment, received or to be sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Segment<'a> {
     /// Sequence number of this segment (modulo 256).
@@ -251,6 +267,180 @@ impl SegmentReceiver {
             true
         } else {
             received_count == 0 && first.wrapping_sub(sequence_number) <= self.actual_window_size
+        }
+    }
+}
+
+/// What the caller must do after handing a SegmentACK to a [`SegmentSender`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AckOutcome {
+    /// The acknowledgment covered nothing new (a duplicate, or one for a
+    /// segment that is not outstanding). Restart the segment timer and keep
+    /// waiting; do not retransmit.
+    Ignored,
+    /// Segments were acknowledged and more remain. Transmit the segments now
+    /// returned by [`SegmentSender::window`] and restart the segment timer.
+    Advanced,
+    /// Every segment has been acknowledged; the transfer is finished.
+    Complete,
+}
+
+/// Sending half of a segmented transfer: splits one message into segments and
+/// decides which of them to transmit as acknowledgments arrive.
+///
+/// After [`new`](SegmentSender::new), transmit the segments in
+/// [`window`](SegmentSender::window) (initially just the first one) and wait
+/// for a SegmentACK. Pass each one to
+/// [`acknowledge`](SegmentSender::acknowledge) and act on the [`AckOutcome`].
+/// If the segment timer expires first, call [`retry`](SegmentSender::retry).
+#[derive(Debug, Clone)]
+pub struct SegmentSender {
+    /// The complete service data being transferred.
+    data: Vec<u8>,
+    /// Service data octets carried by every segment but the last.
+    segment_size: usize,
+    /// Total number of segments.
+    segment_count: usize,
+    /// Window size this sender proposes in each segment.
+    proposed_window_size: u8,
+    /// Window size currently granted by the receiver.
+    actual_window_size: u8,
+    /// Number of segments acknowledged so far; also the index of the first
+    /// segment of the current window.
+    acknowledged: usize,
+    /// Number of segments in the current window, i.e. sent and unacknowledged.
+    in_flight: usize,
+    /// Consecutive timeouts since the last acknowledgment that made progress.
+    retry_count: u8,
+}
+
+impl SegmentSender {
+    /// Prepare to send `data` in segments of at most `segment_size` octets.
+    ///
+    /// `segment_size` is the service data per segment: the largest APDU the
+    /// receiver accepts minus [`CONFIRMED_REQUEST_SEGMENT_HEADER_LEN`] or
+    /// [`COMPLEX_ACK_SEGMENT_HEADER_LEN`]. `proposed_window_size` is clamped
+    /// to 1..=127. `max_segments` is the receiver's limit, if it stated one.
+    ///
+    /// # Errors
+    ///
+    /// [`AbortReason::BufferOverflow`] if `segment_size` is zero or the message
+    /// needs more than `max_segments` segments.
+    pub fn new(
+        data: Vec<u8>,
+        segment_size: usize,
+        proposed_window_size: u8,
+        max_segments: Option<usize>,
+    ) -> Result<Self, AbortReason> {
+        if segment_size == 0 {
+            return Err(AbortReason::BufferOverflow);
+        }
+        // An empty message still occupies one (empty) segment.
+        let segment_count = data.len().div_ceil(segment_size).max(1);
+        if max_segments.is_some_and(|limit| segment_count > limit) {
+            return Err(AbortReason::BufferOverflow);
+        }
+
+        Ok(Self {
+            data,
+            segment_size,
+            segment_count,
+            proposed_window_size: proposed_window_size.clamp(1, MAX_WINDOW_SIZE),
+            // Until the receiver grants a window, only the first segment may
+            // be outstanding.
+            actual_window_size: 1,
+            acknowledged: 0,
+            in_flight: 1,
+            retry_count: 0,
+        })
+    }
+
+    /// The segments of the current window, in order: those to transmit after
+    /// construction, after [`AckOutcome::Advanced`], or after a successful
+    /// [`retry`](SegmentSender::retry). Empty once the transfer is complete.
+    pub fn window(&self) -> impl Iterator<Item = Segment<'_>> + '_ {
+        (self.acknowledged..self.acknowledged + self.in_flight).map(|index| self.segment(index))
+    }
+
+    /// Process a SegmentACK from the receiver. A negative acknowledgment is
+    /// handled like a positive one: either way it reports the last segment
+    /// received in order.
+    ///
+    /// # Errors
+    ///
+    /// [`AbortReason::WindowSizeOutOfRange`] if the acknowledgment grants a
+    /// window size outside 1..=127.
+    pub fn acknowledge(&mut self, ack: SegmentAck) -> Result<AckOutcome, AbortReason> {
+        if !(1..=MAX_WINDOW_SIZE).contains(&ack.window_size) {
+            return Err(AbortReason::WindowSizeOutOfRange);
+        }
+        if self.is_complete() {
+            return Ok(AckOutcome::Complete);
+        }
+
+        // Sequence numbers wrap, so the acknowledged segment is located by
+        // its distance from the start of the window.
+        let offset = ack.sequence_number.wrapping_sub(self.acknowledged as u8) as usize;
+        if offset >= self.in_flight {
+            return Ok(AckOutcome::Ignored);
+        }
+
+        self.acknowledged += offset + 1;
+        self.actual_window_size = ack.window_size.min(self.proposed_window_size);
+        self.retry_count = 0;
+        self.in_flight =
+            (self.actual_window_size as usize).min(self.segment_count - self.acknowledged);
+
+        Ok(if self.is_complete() {
+            AckOutcome::Complete
+        } else {
+            AckOutcome::Advanced
+        })
+    }
+
+    /// Record that the segment timer expired with no useful acknowledgment.
+    ///
+    /// Returns `true` if the caller should retransmit
+    /// [`window`](SegmentSender::window) and wait again, or `false` if
+    /// `max_retries` (the device's `Number_Of_APDU_Retries`) retransmissions
+    /// have already gone unanswered and the transfer must be abandoned.
+    pub fn retry(&mut self, max_retries: u8) -> bool {
+        if self.is_complete() || self.retry_count >= max_retries {
+            return false;
+        }
+        self.retry_count += 1;
+        true
+    }
+
+    /// Whether every segment has been acknowledged.
+    pub fn is_complete(&self) -> bool {
+        self.acknowledged == self.segment_count
+    }
+
+    /// Total number of segments in the message.
+    pub fn segment_count(&self) -> usize {
+        self.segment_count
+    }
+
+    /// Number of segments the receiver has acknowledged.
+    pub fn segments_acknowledged(&self) -> usize {
+        self.acknowledged
+    }
+
+    /// The window size currently granted by the receiver (1 until the first
+    /// acknowledgment arrives).
+    pub fn window_size(&self) -> u8 {
+        self.actual_window_size
+    }
+
+    fn segment(&self, index: usize) -> Segment<'_> {
+        let start = (index * self.segment_size).min(self.data.len());
+        let end = (start + self.segment_size).min(self.data.len());
+        Segment {
+            sequence_number: index as u8,
+            proposed_window_size: self.proposed_window_size,
+            more_follows: index + 1 < self.segment_count,
+            data: &self.data[start..end],
         }
     }
 }
@@ -488,5 +678,262 @@ mod tests {
         };
         assert_eq!(ack.to_apdu(42, false).encode(), [0x42, 42, 9, 4]);
         assert_eq!(ack.to_apdu(42, true).encode(), [0x43, 42, 9, 4]);
+    }
+
+    // --- SegmentSender ---------------------------------------------------
+
+    fn sequence_numbers(sender: &SegmentSender) -> Vec<u8> {
+        sender.window().map(|s| s.sequence_number).collect()
+    }
+
+    fn ack_for(sequence_number: u8, window_size: u8) -> SegmentAck {
+        SegmentAck {
+            negative: false,
+            sequence_number,
+            window_size,
+        }
+    }
+
+    #[test]
+    fn sender_splits_data_into_segments() {
+        let sender = SegmentSender::new((0..10).collect(), 4, 8, None).unwrap();
+        assert_eq!(sender.segment_count(), 3);
+
+        let first: Vec<Segment<'_>> = sender.window().collect();
+        assert_eq!(
+            first,
+            vec![Segment {
+                sequence_number: 0,
+                proposed_window_size: 8,
+                more_follows: true,
+                data: &[0, 1, 2, 3],
+            }]
+        );
+    }
+
+    #[test]
+    fn sender_sends_only_first_segment_until_window_is_granted() {
+        let mut sender = SegmentSender::new(vec![0; 100], 10, 8, None).unwrap();
+        assert_eq!(sender.window_size(), 1);
+        assert_eq!(sequence_numbers(&sender), vec![0]);
+
+        // The receiver grants 4: the next window is segments 1-4.
+        assert_eq!(sender.acknowledge(ack_for(0, 4)), Ok(AckOutcome::Advanced));
+        assert_eq!(sender.window_size(), 4);
+        assert_eq!(sequence_numbers(&sender), vec![1, 2, 3, 4]);
+
+        assert_eq!(sender.acknowledge(ack_for(4, 4)), Ok(AckOutcome::Advanced));
+        assert_eq!(sequence_numbers(&sender), vec![5, 6, 7, 8]);
+
+        // The last window is short, and its final segment clears more-follows.
+        assert_eq!(sender.acknowledge(ack_for(8, 4)), Ok(AckOutcome::Advanced));
+        let last: Vec<Segment<'_>> = sender.window().collect();
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].sequence_number, 9);
+        assert!(!last[0].more_follows);
+
+        assert_eq!(sender.acknowledge(ack_for(9, 4)), Ok(AckOutcome::Complete));
+        assert!(sender.is_complete());
+        assert_eq!(sender.window().count(), 0);
+    }
+
+    #[test]
+    fn sender_resumes_after_partially_acknowledged_window() {
+        let mut sender = SegmentSender::new(vec![0; 100], 10, 4, None).unwrap();
+        sender.acknowledge(ack_for(0, 4)).unwrap();
+        assert_eq!(sequence_numbers(&sender), vec![1, 2, 3, 4]);
+
+        // Segment 3 was lost: the receiver reports 2 with a negative ack.
+        let nak = SegmentAck {
+            negative: true,
+            sequence_number: 2,
+            window_size: 4,
+        };
+        assert_eq!(sender.acknowledge(nak), Ok(AckOutcome::Advanced));
+        assert_eq!(sender.segments_acknowledged(), 3);
+        assert_eq!(sequence_numbers(&sender), vec![3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn sender_ignores_acks_outside_the_window() {
+        let mut sender = SegmentSender::new(vec![0; 100], 10, 4, None).unwrap();
+        sender.acknowledge(ack_for(0, 4)).unwrap();
+        sender.acknowledge(ack_for(4, 4)).unwrap();
+        assert_eq!(sequence_numbers(&sender), vec![5, 6, 7, 8]);
+
+        // A repeat of an earlier ack, and one for a segment not yet sent.
+        assert_eq!(sender.acknowledge(ack_for(4, 4)), Ok(AckOutcome::Ignored));
+        assert_eq!(sender.acknowledge(ack_for(9, 4)), Ok(AckOutcome::Ignored));
+        assert_eq!(sequence_numbers(&sender), vec![5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn sender_never_exceeds_its_proposed_window() {
+        let mut sender = SegmentSender::new(vec![0; 100], 10, 2, None).unwrap();
+        // A receiver must not grant more than was proposed; if it does, the
+        // sender keeps to its own proposal.
+        sender.acknowledge(ack_for(0, 16)).unwrap();
+        assert_eq!(sender.window_size(), 2);
+        assert_eq!(sequence_numbers(&sender), vec![1, 2]);
+    }
+
+    #[test]
+    fn sender_rejects_out_of_range_window_in_ack() {
+        for window in [0u8, 128] {
+            let mut sender = SegmentSender::new(vec![0; 100], 10, 4, None).unwrap();
+            assert_eq!(
+                sender.acknowledge(ack_for(0, window)),
+                Err(AbortReason::WindowSizeOutOfRange)
+            );
+        }
+    }
+
+    #[test]
+    fn sender_retries_are_bounded_and_reset_by_progress() {
+        let mut sender = SegmentSender::new(vec![0; 100], 10, 4, None).unwrap();
+
+        assert!(sender.retry(2));
+        assert!(sender.retry(2));
+        assert!(!sender.retry(2));
+        // A retry retransmits the same window.
+        assert_eq!(sequence_numbers(&sender), vec![0]);
+
+        // Progress clears the count; an ignored ack does not.
+        sender.acknowledge(ack_for(0, 4)).unwrap();
+        assert!(sender.retry(2));
+        assert_eq!(sender.acknowledge(ack_for(0, 4)), Ok(AckOutcome::Ignored));
+        assert!(sender.retry(2));
+        assert!(!sender.retry(2));
+
+        assert!(!SegmentSender::new(vec![0; 10], 10, 4, None)
+            .unwrap()
+            .retry(0));
+    }
+
+    #[test]
+    fn sender_enforces_segment_limit() {
+        // 100 octets in tens is exactly 10 segments.
+        assert!(SegmentSender::new(vec![0; 100], 10, 4, Some(10)).is_ok());
+        assert_eq!(
+            SegmentSender::new(vec![0; 101], 10, 4, Some(10)).unwrap_err(),
+            AbortReason::BufferOverflow
+        );
+        assert_eq!(
+            SegmentSender::new(vec![0; 10], 0, 4, None).unwrap_err(),
+            AbortReason::BufferOverflow
+        );
+    }
+
+    #[test]
+    fn sender_clamps_proposed_window_size() {
+        let sender = SegmentSender::new(vec![0; 10], 10, 0, None).unwrap();
+        assert_eq!(sender.window().next().unwrap().proposed_window_size, 1);
+        let sender = SegmentSender::new(vec![0; 10], 10, 200, None).unwrap();
+        assert_eq!(sender.window().next().unwrap().proposed_window_size, 127);
+    }
+
+    #[test]
+    fn sender_handles_empty_and_single_segment_messages() {
+        let mut sender = SegmentSender::new(Vec::new(), 10, 4, None).unwrap();
+        let only: Vec<Segment<'_>> = sender.window().collect();
+        assert_eq!(only.len(), 1);
+        assert!(only[0].data.is_empty());
+        assert!(!only[0].more_follows);
+        assert_eq!(sender.acknowledge(ack_for(0, 4)), Ok(AckOutcome::Complete));
+        // Further acks are harmless.
+        assert_eq!(sender.acknowledge(ack_for(0, 4)), Ok(AckOutcome::Complete));
+    }
+
+    /// Run a sender against a receiver over a lossy link. `lost` lists
+    /// transmissions to drop, counted from 0 across the whole transfer.
+    /// Returns the reassembled data and the number of sender timeouts.
+    fn transfer(
+        data: &[u8],
+        segment_size: usize,
+        sender_window: u8,
+        receiver_window: u8,
+        lost: &[usize],
+    ) -> (Vec<u8>, usize) {
+        let mut sender =
+            SegmentSender::new(data.to_vec(), segment_size, sender_window, None).unwrap();
+        let mut receiver: Option<SegmentReceiver> = None;
+        let mut transmissions = 0usize;
+        let mut timeouts = 0usize;
+
+        while !sender.is_complete() {
+            // Deliver the current window, collecting whatever the receiver
+            // wants acknowledged.
+            let mut acks = Vec::new();
+            for segment in sender.window() {
+                let dropped = lost.contains(&transmissions);
+                transmissions += 1;
+                if dropped {
+                    continue;
+                }
+                let received = match receiver.as_mut() {
+                    Some(active) => active.receive(segment).unwrap(),
+                    None => {
+                        let (started, received) =
+                            SegmentReceiver::start(segment, receiver_window, usize::MAX).unwrap();
+                        receiver = Some(started);
+                        received
+                    }
+                };
+                acks.extend(received.ack);
+            }
+
+            let mut progressed = false;
+            for ack in acks {
+                if sender.acknowledge(ack).unwrap() != AckOutcome::Ignored {
+                    progressed = true;
+                    // The window moved; later acks of this round are stale.
+                    break;
+                }
+            }
+            if !progressed {
+                timeouts += 1;
+                assert!(sender.retry(3), "transfer stalled");
+            }
+        }
+
+        let receiver = receiver.expect("receiver was started");
+        assert!(receiver.is_complete());
+        (receiver.into_data().unwrap(), timeouts)
+    }
+
+    #[test]
+    fn sender_and_receiver_complete_a_clean_transfer() {
+        let data: Vec<u8> = (0..2000u32).map(|i| (i % 251) as u8).collect();
+        let (received, timeouts) = transfer(&data, 7, 16, 4, &[]);
+        assert_eq!(received, data);
+        assert_eq!(timeouts, 0);
+    }
+
+    #[test]
+    fn sender_and_receiver_wrap_sequence_numbers_together() {
+        // 3000 single-octet segments: the sequence number wraps eleven times.
+        let data: Vec<u8> = (0..3000u32).map(|i| (i % 253) as u8).collect();
+        let (received, timeouts) = transfer(&data, 1, 127, 127, &[]);
+        assert_eq!(received, data);
+        assert_eq!(timeouts, 0);
+    }
+
+    #[test]
+    fn sender_and_receiver_recover_from_losses() {
+        let data: Vec<u8> = (0..500u32).map(|i| (i % 249) as u8).collect();
+
+        // The very first segment, a mid-window segment, the last segment of a
+        // window (so no ack is produced), and a retransmission.
+        for lost in [
+            vec![0],
+            vec![3],
+            vec![4],
+            vec![2, 5, 6],
+            vec![0, 1],
+            vec![10, 11, 12, 13],
+        ] {
+            let (received, _) = transfer(&data, 10, 4, 4, &lost);
+            assert_eq!(received, data, "lost transmissions {lost:?}");
+        }
     }
 }
