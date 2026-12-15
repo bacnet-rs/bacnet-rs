@@ -26,7 +26,10 @@ use std::time::{Duration, Instant};
 use alloc::{collections::BTreeMap as HashMap, string::String, vec::Vec};
 
 use crate::{
-    app::{Apdu, MaxApduSize, MaxSegments},
+    app::{
+        segmentation::{Segment, SegmentReceiver},
+        Apdu, MaxApduSize, MaxSegments,
+    },
     datalink::bip::BACNET_IP_PORT,
     encoding::{
         decode_object_identifier,
@@ -47,6 +50,33 @@ use crate::{
 const BVLC_ORIGINAL_UNICAST: u8 = 0x0A;
 /// BVLC function code: Original-Broadcast-NPDU (local subnet broadcast).
 const BVLC_ORIGINAL_BROADCAST: u8 = 0x0B;
+
+/// Most segments the client accepts in one response, as advertised in the
+/// header of every confirmed request.
+const MAX_SEGMENTS_ACCEPTED: MaxSegments = MaxSegments::SixtyFour;
+/// The same limit as a count, enforced while reassembling a response.
+const MAX_RESPONSE_SEGMENTS: usize = 64;
+/// Largest number of segments the client lets a device send between two
+/// SegmentACKs. A device proposing a smaller window gets the smaller one.
+const SEGMENT_WINDOW_SIZE: u8 = 16;
+
+/// A frame recognised as belonging to the confirmed request in flight.
+enum ConfirmedResponse {
+    /// The whole response: ComplexAck service data, or empty for a SimpleAck.
+    Complete(Vec<u8>),
+    /// One segment of a segmented ComplexAck.
+    Segment {
+        header: SegmentHeader,
+        data: Vec<u8>,
+    },
+}
+
+/// Segmentation fields from the header of a segmented ComplexAck.
+struct SegmentHeader {
+    sequence_number: u8,
+    proposed_window_size: u8,
+    more_follows: bool,
+}
 
 /// High-level BACnet client for device communication
 #[cfg(feature = "std")]
@@ -889,6 +919,11 @@ impl BacnetClient {
     /// ComplexAck service data on success, an empty `Vec` for a SimpleAck, or a
     /// typed [`ClientError`] if the device responds with Error/Reject/Abort or
     /// the request times out.
+    ///
+    /// A segmented ComplexAck is reassembled transparently: each window of
+    /// segments is acknowledged with a SegmentACK and the complete service data
+    /// is returned once the final segment arrives. The timeout then applies to
+    /// the wait for each further segment rather than to the whole response.
     fn send_confirmed_request(
         &self,
         target: &BacnetTarget,
@@ -900,7 +935,7 @@ impl BacnetClient {
             segmented: false,
             more_follows: false,
             segmented_response_accepted: true,
-            max_segments: MaxSegments::Unspecified,
+            max_segments: MAX_SEGMENTS_ACCEPTED,
             max_response_size: MaxApduSize::Up1476,
             invoke_id,
             sequence_number: None,
@@ -916,21 +951,13 @@ impl BacnetClient {
 
         // Wait for response
         let mut recv_buffer = [0u8; 1500];
-        let start_time = Instant::now();
+        let mut receiver: Option<SegmentReceiver> = None;
+        let mut deadline = Instant::now() + self.timeout;
 
-        while start_time.elapsed() < self.timeout {
-            match self.socket.recv_from(&mut recv_buffer) {
-                Ok((len, source)) => {
-                    if source == target.address {
-                        // A matching Error/Reject/Abort surfaces as Err here; an
-                        // unrelated frame yields None so we keep waiting.
-                        if let Some(response_data) =
-                            self.interpret_confirmed_response(&recv_buffer[..len], invoke_id)?
-                        {
-                            return Ok(response_data);
-                        }
-                    }
-                }
+        while Instant::now() < deadline {
+            let len = match self.socket.recv_from(&mut recv_buffer) {
+                Ok((len, source)) if source == target.address => len,
+                Ok(_) => continue,
                 // A per-recv socket timeout is WouldBlock on Unix and TimedOut
                 // on Windows; both mean "nothing yet", so keep waiting until our
                 // own deadline elapses.
@@ -943,15 +970,76 @@ impl BacnetClient {
                     continue
                 }
                 Err(e) => return Err(e.into()),
+            };
+
+            // A matching Error/Reject/Abort surfaces as Err here; an unrelated
+            // frame yields None so we keep waiting.
+            let (segment_header, data) =
+                match self.interpret_confirmed_response(&recv_buffer[..len], invoke_id)? {
+                    Some(ConfirmedResponse::Complete(data)) => return Ok(data),
+                    Some(ConfirmedResponse::Segment { header, data }) => (header, data),
+                    None => continue,
+                };
+
+            let segment = Segment {
+                sequence_number: segment_header.sequence_number,
+                proposed_window_size: segment_header.proposed_window_size,
+                more_follows: segment_header.more_follows,
+                data: &data,
+            };
+            let outcome = match receiver.as_mut() {
+                Some(active) => active.receive(segment),
+                None => SegmentReceiver::start(segment, SEGMENT_WINDOW_SIZE, MAX_RESPONSE_SEGMENTS)
+                    .map(|(started, received)| {
+                        receiver = Some(started);
+                        received
+                    }),
+            };
+
+            let received = match outcome {
+                Ok(received) => received,
+                Err(abort_reason) => {
+                    // The transfer cannot continue; tell the device so it
+                    // stops sending, then report the same reason locally.
+                    let abort = Apdu::Abort {
+                        server: false,
+                        invoke_id,
+                        abort_reason,
+                    };
+                    self.send_apdu(target, &abort, false)?;
+                    return Err(ClientError::Abort(abort_reason));
+                }
+            };
+
+            if let Some(ack) = received.ack {
+                self.send_apdu(target, &ack.to_apdu(invoke_id, false), false)?;
             }
+            if received.complete {
+                return Ok(receiver
+                    .take()
+                    .and_then(SegmentReceiver::into_data)
+                    .unwrap_or_default());
+            }
+
+            // Every segment restarts the wait for the next one.
+            deadline = Instant::now() + self.timeout;
         }
 
         Err(ClientError::Timeout)
     }
 
     fn create_confirmed_frame(&self, target: &BacnetTarget, apdu_data: &[u8]) -> Vec<u8> {
+        Self::create_apdu_frame(target, apdu_data, true)
+    }
+
+    /// Wrap an encoded APDU in NPDU + BVLC framing addressed to `target`.
+    fn create_apdu_frame(
+        target: &BacnetTarget,
+        apdu_data: &[u8],
+        expecting_reply: bool,
+    ) -> Vec<u8> {
         let mut npdu = Npdu::new();
-        npdu.control.expecting_reply = true;
+        npdu.control.expecting_reply = expecting_reply;
         npdu.control.priority = 0;
         if let Some(route) = &target.route {
             npdu.set_destination(route.clone());
@@ -962,6 +1050,18 @@ impl BacnetClient {
         let mut message = npdu_data;
         message.extend_from_slice(apdu_data);
         Self::wrap_bvlc(BVLC_ORIGINAL_UNICAST, &message)
+    }
+
+    /// Encode and send an APDU to `target`.
+    fn send_apdu(
+        &self,
+        target: &BacnetTarget,
+        apdu: &Apdu,
+        expecting_reply: bool,
+    ) -> Result<(), ClientError> {
+        let frame = Self::create_apdu_frame(target, &apdu.encode(), expecting_reply);
+        self.socket.send_to(&frame, target.address)?;
+        Ok(())
     }
 
     /// Parse I-Am response
@@ -1070,8 +1170,10 @@ impl BacnetClient {
     /// Interpret a received datalink frame as a response to `expected_invoke_id`.
     ///
     /// Returns:
-    /// - `Ok(Some(data))` for the matching ComplexAck (service data) or
-    ///   SimpleAck (empty),
+    /// - `Ok(Some(ConfirmedResponse::Complete(data)))` for the matching
+    ///   unsegmented ComplexAck (service data) or SimpleAck (empty),
+    /// - `Ok(Some(ConfirmedResponse::Segment { .. }))` for one segment of a
+    ///   matching segmented ComplexAck,
     /// - `Err(..)` when the device returned a matching Error / Reject / Abort,
     /// - `Ok(None)` when the frame is unrelated (wrong invoke ID, not a
     ///   response, or unparseable) and the caller should keep waiting.
@@ -1087,7 +1189,7 @@ impl BacnetClient {
         &self,
         data: &[u8],
         expected_invoke_id: u8,
-    ) -> Result<Option<Vec<u8>>, ClientError> {
+    ) -> Result<Option<ConfirmedResponse>, ClientError> {
         let frame = match Self::decode_bacnet_ip_frame(data, SocketAddr::from(([0, 0, 0, 0], 0))) {
             Some(frame) => frame,
             None => return Ok(None),
@@ -1099,12 +1201,31 @@ impl BacnetClient {
 
         match apdu {
             Apdu::ComplexAck {
+                segmented: true,
+                more_follows,
+                invoke_id,
+                sequence_number: Some(sequence_number),
+                proposed_window_size: Some(proposed_window_size),
+                service_data,
+                ..
+            } if invoke_id == expected_invoke_id => Ok(Some(ConfirmedResponse::Segment {
+                header: SegmentHeader {
+                    sequence_number,
+                    proposed_window_size,
+                    more_follows,
+                },
+                data: service_data,
+            })),
+            Apdu::ComplexAck {
+                segmented: false,
                 invoke_id,
                 service_data,
                 ..
-            } if invoke_id == expected_invoke_id => Ok(Some(service_data)),
+            } if invoke_id == expected_invoke_id => {
+                Ok(Some(ConfirmedResponse::Complete(service_data)))
+            }
             Apdu::SimpleAck { invoke_id, .. } if invoke_id == expected_invoke_id => {
-                Ok(Some(Vec::new()))
+                Ok(Some(ConfirmedResponse::Complete(Vec::new())))
             }
             Apdu::Error {
                 invoke_id,
