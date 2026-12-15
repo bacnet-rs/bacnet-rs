@@ -61,6 +61,8 @@ use crate::encoding::{decode_enumerated, encode_enumerated};
 use crate::object::Segmentation;
 use crate::service::{AbortReason, ConfirmedServiceChoice, RejectReason, UnconfirmedServiceChoice};
 
+pub mod segmentation;
+
 /// Result type for application layer operations
 #[cfg(feature = "std")]
 pub type Result<T> = std::result::Result<T, ApplicationError>;
