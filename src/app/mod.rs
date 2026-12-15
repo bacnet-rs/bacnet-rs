@@ -210,7 +210,52 @@ pub enum MaxApduSize {
     Up1476 = 5,
 }
 
+impl MaxSegments {
+    /// Decode the 3-bit max-segments-accepted field of a Confirmed-Request
+    /// header. Only the low three bits of `bits` are used.
+    pub fn from_bits(bits: u8) -> Self {
+        match bits & 0x07 {
+            1 => MaxSegments::Two,
+            2 => MaxSegments::Four,
+            3 => MaxSegments::Eight,
+            4 => MaxSegments::Sixteen,
+            5 => MaxSegments::ThirtyTwo,
+            6 => MaxSegments::SixtyFour,
+            7 => MaxSegments::GreaterThan64,
+            _ => MaxSegments::Unspecified,
+        }
+    }
+
+    /// The number of segments the sender of this value will accept, or `None`
+    /// when it did not state a bound (`Unspecified` or `GreaterThan64`).
+    pub fn limit(&self) -> Option<usize> {
+        match self {
+            MaxSegments::Unspecified | MaxSegments::GreaterThan64 => None,
+            MaxSegments::Two => Some(2),
+            MaxSegments::Four => Some(4),
+            MaxSegments::Eight => Some(8),
+            MaxSegments::Sixteen => Some(16),
+            MaxSegments::ThirtyTwo => Some(32),
+            MaxSegments::SixtyFour => Some(64),
+        }
+    }
+}
+
 impl MaxApduSize {
+    /// Decode the 4-bit max-APDU-length-accepted field of a Confirmed-Request
+    /// header. Only the low four bits of `bits` are used; the reserved
+    /// encodings (6-15) are treated as the 50-octet minimum.
+    pub fn from_bits(bits: u8) -> Self {
+        match bits & 0x0F {
+            1 => MaxApduSize::Up128,
+            2 => MaxApduSize::Up206,
+            3 => MaxApduSize::Up480,
+            4 => MaxApduSize::Up1024,
+            5 => MaxApduSize::Up1476,
+            _ => MaxApduSize::Up50,
+        }
+    }
+
     /// Get the actual size in bytes
     pub fn size(&self) -> usize {
         match self {
@@ -293,13 +338,12 @@ impl Apdu {
                 buffer.push(*invoke_id);
 
                 // Sequence number and window size (if segmented)
+                // Both octets are mandatory in a segmented PDU, so a missing
+                // value falls back to the first segment / smallest window
+                // rather than producing a header the peer cannot parse.
                 if *segmented {
-                    if let Some(seq_num) = sequence_number {
-                        buffer.push(*seq_num);
-                    }
-                    if let Some(window_size) = proposed_window_size {
-                        buffer.push(*window_size);
-                    }
+                    buffer.push(sequence_number.unwrap_or(0));
+                    buffer.push(proposed_window_size.unwrap_or(1));
                 }
 
                 // Service choice
@@ -356,13 +400,12 @@ impl Apdu {
                 buffer.push(*invoke_id);
 
                 // Sequence number and window size (if segmented)
+                // Both octets are mandatory in a segmented PDU, so a missing
+                // value falls back to the first segment / smallest window
+                // rather than producing a header the peer cannot parse.
                 if *segmented {
-                    if let Some(seq_num) = sequence_number {
-                        buffer.push(*seq_num);
-                    }
-                    if let Some(window_size) = proposed_window_size {
-                        buffer.push(*window_size);
-                    }
+                    buffer.push(sequence_number.unwrap_or(0));
+                    buffer.push(proposed_window_size.unwrap_or(1));
                 }
 
                 // Service choice
@@ -480,45 +523,21 @@ impl Apdu {
                 let segmented_response_accepted = (pdu_type_byte & 0x02) != 0;
 
                 let max_info = data[1];
-                let max_segments = match (max_info >> 4) & 0x07 {
-                    0 => MaxSegments::Unspecified,
-                    1 => MaxSegments::Two,
-                    2 => MaxSegments::Four,
-                    3 => MaxSegments::Eight,
-                    4 => MaxSegments::Sixteen,
-                    5 => MaxSegments::ThirtyTwo,
-                    6 => MaxSegments::SixtyFour,
-                    7 => MaxSegments::GreaterThan64,
-                    _ => MaxSegments::Unspecified,
-                };
-
-                let max_response_size = match max_info & 0x0F {
-                    0 => MaxApduSize::Up50,
-                    1 => MaxApduSize::Up128,
-                    2 => MaxApduSize::Up206,
-                    3 => MaxApduSize::Up480,
-                    4 => MaxApduSize::Up1024,
-                    5 => MaxApduSize::Up1476,
-                    _ => MaxApduSize::Up50,
-                };
+                let max_segments = MaxSegments::from_bits(max_info >> 4);
+                let max_response_size = MaxApduSize::from_bits(max_info);
 
                 let invoke_id = data[2];
                 let mut pos = 3;
 
                 let (sequence_number, proposed_window_size) = if segmented {
-                    let seq_num = if pos < data.len() {
-                        Some(data[pos])
-                    } else {
-                        None
-                    };
-                    pos += 1;
-                    let win_size = if pos < data.len() {
-                        Some(data[pos])
-                    } else {
-                        None
-                    };
-                    pos += 1;
-                    (seq_num, win_size)
+                    if data.len() < pos + 2 {
+                        return Err(ApplicationError::InvalidApdu(
+                            "Segmented PDU missing sequence number or window size".to_string(),
+                        ));
+                    }
+                    let fields = (Some(data[pos]), Some(data[pos + 1]));
+                    pos += 2;
+                    fields
                 } else {
                     (None, None)
                 };
@@ -608,19 +627,14 @@ impl Apdu {
                 let mut pos = 2;
 
                 let (sequence_number, proposed_window_size) = if segmented {
-                    let seq_num = if pos < data.len() {
-                        Some(data[pos])
-                    } else {
-                        None
-                    };
-                    pos += 1;
-                    let win_size = if pos < data.len() {
-                        Some(data[pos])
-                    } else {
-                        None
-                    };
-                    pos += 1;
-                    (seq_num, win_size)
+                    if data.len() < pos + 2 {
+                        return Err(ApplicationError::InvalidApdu(
+                            "Segmented PDU missing sequence number or window size".to_string(),
+                        ));
+                    }
+                    let fields = (Some(data[pos]), Some(data[pos + 1]));
+                    pos += 2;
+                    fields
                 } else {
                     (None, None)
                 };
@@ -1788,6 +1802,211 @@ mod tests {
             }
             _ => panic!("Expected ConfirmedRequest"),
         }
+    }
+
+    // Header layouts below follow ASHRAE 135 clause 20.1 (fixed part of each
+    // APDU): the octets are written out by hand rather than produced by
+    // `encode`, so the tests pin the wire format and not just a round trip.
+
+    #[test]
+    fn test_segmented_confirmed_request_wire_format() {
+        let apdu = Apdu::ConfirmedRequest {
+            segmented: true,
+            more_follows: true,
+            segmented_response_accepted: true,
+            max_segments: MaxSegments::SixtyFour,
+            max_response_size: MaxApduSize::Up1476,
+            invoke_id: 7,
+            sequence_number: Some(3),
+            proposed_window_size: Some(16),
+            service_choice: ConfirmedServiceChoice::ReadPropertyMultiple,
+            service_data: vec![0xAA, 0xBB],
+        };
+
+        // type 0 | SEG | MOR | SA, max-segs 64 (110) | max-apdu 1476 (0101),
+        // invoke id, sequence number, proposed window size, service choice.
+        let expected = [0x0E, 0x65, 0x07, 0x03, 0x10, 0x0E, 0xAA, 0xBB];
+        assert_eq!(apdu.encode(), expected);
+
+        match Apdu::decode(&expected).unwrap() {
+            Apdu::ConfirmedRequest {
+                segmented,
+                more_follows,
+                segmented_response_accepted,
+                max_segments,
+                max_response_size,
+                invoke_id,
+                sequence_number,
+                proposed_window_size,
+                service_choice,
+                service_data,
+            } => {
+                assert!(segmented);
+                assert!(more_follows);
+                assert!(segmented_response_accepted);
+                assert_eq!(max_segments, MaxSegments::SixtyFour);
+                assert_eq!(max_response_size, MaxApduSize::Up1476);
+                assert_eq!(invoke_id, 7);
+                assert_eq!(sequence_number, Some(3));
+                assert_eq!(proposed_window_size, Some(16));
+                assert_eq!(service_choice, ConfirmedServiceChoice::ReadPropertyMultiple);
+                assert_eq!(service_data, vec![0xAA, 0xBB]);
+            }
+            other => panic!("Expected ConfirmedRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_segmented_complex_ack_wire_format() {
+        // Final segment: SEG set, MOR clear.
+        let apdu = Apdu::ComplexAck {
+            segmented: true,
+            more_follows: false,
+            invoke_id: 7,
+            sequence_number: Some(255),
+            proposed_window_size: Some(4),
+            service_choice: ConfirmedServiceChoice::ReadProperty,
+            service_data: vec![0x01, 0x02, 0x03],
+        };
+
+        let expected = [0x38, 0x07, 0xFF, 0x04, 0x0C, 0x01, 0x02, 0x03];
+        assert_eq!(apdu.encode(), expected);
+
+        match Apdu::decode(&expected).unwrap() {
+            Apdu::ComplexAck {
+                segmented,
+                more_follows,
+                invoke_id,
+                sequence_number,
+                proposed_window_size,
+                service_choice,
+                service_data,
+            } => {
+                assert!(segmented);
+                assert!(!more_follows);
+                assert_eq!(invoke_id, 7);
+                assert_eq!(sequence_number, Some(255));
+                assert_eq!(proposed_window_size, Some(4));
+                assert_eq!(service_choice, ConfirmedServiceChoice::ReadProperty);
+                assert_eq!(service_data, vec![0x01, 0x02, 0x03]);
+            }
+            other => panic!("Expected ComplexAck, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_unsegmented_complex_ack_has_no_segment_octets() {
+        let apdu = Apdu::ComplexAck {
+            segmented: false,
+            more_follows: false,
+            invoke_id: 9,
+            // Ignored when the PDU is not segmented.
+            sequence_number: Some(1),
+            proposed_window_size: Some(1),
+            service_choice: ConfirmedServiceChoice::ReadProperty,
+            service_data: vec![0x55],
+        };
+        assert_eq!(apdu.encode(), [0x30, 0x09, 0x0C, 0x55]);
+    }
+
+    #[test]
+    fn test_segment_ack_wire_format() {
+        // (negative, server, first octet)
+        for (negative, server, first) in [
+            (false, false, 0x40),
+            (false, true, 0x41),
+            (true, false, 0x42),
+            (true, true, 0x43),
+        ] {
+            let apdu = Apdu::SegmentAck {
+                negative,
+                server,
+                invoke_id: 200,
+                sequence_number: 12,
+                window_size: 8,
+            };
+            let expected = [first, 200, 12, 8];
+            assert_eq!(apdu.encode(), expected);
+
+            match Apdu::decode(&expected).unwrap() {
+                Apdu::SegmentAck {
+                    negative: n,
+                    server: s,
+                    invoke_id,
+                    sequence_number,
+                    window_size,
+                } => {
+                    assert_eq!((n, s), (negative, server));
+                    assert_eq!(invoke_id, 200);
+                    assert_eq!(sequence_number, 12);
+                    assert_eq!(window_size, 8);
+                }
+                other => panic!("Expected SegmentAck, got {other:?}"),
+            }
+        }
+
+        assert!(Apdu::decode(&[0x40, 200, 12]).is_err());
+    }
+
+    #[test]
+    fn test_segmented_pdu_truncated_header_is_rejected() {
+        // Segmented Confirmed-Request cut off after the sequence number.
+        assert!(Apdu::decode(&[0x0C, 0x05, 0x01, 0x00]).is_err());
+        // Segmented ComplexACK with the segment octets but no service choice.
+        assert!(Apdu::decode(&[0x3C, 0x01, 0x00, 0x04]).is_err());
+        // Segmented ComplexACK cut off after the invoke ID. The third octet is
+        // present here only to satisfy the minimum length; it is the sequence
+        // number, so the window size is what is missing.
+        assert!(Apdu::decode(&[0x3C, 0x01, 0x00]).is_err());
+    }
+
+    #[test]
+    fn test_segmented_encode_defaults_missing_segment_octets() {
+        let apdu = Apdu::ComplexAck {
+            segmented: true,
+            more_follows: true,
+            invoke_id: 1,
+            sequence_number: None,
+            proposed_window_size: None,
+            service_choice: ConfirmedServiceChoice::ReadProperty,
+            service_data: Vec::new(),
+        };
+        // Still a parseable header: sequence 0, window 1.
+        assert_eq!(apdu.encode(), [0x3C, 0x01, 0x00, 0x01, 0x0C]);
+    }
+
+    #[test]
+    fn test_max_segments_bits_and_limit() {
+        let table = [
+            (0, MaxSegments::Unspecified, None),
+            (1, MaxSegments::Two, Some(2)),
+            (2, MaxSegments::Four, Some(4)),
+            (3, MaxSegments::Eight, Some(8)),
+            (4, MaxSegments::Sixteen, Some(16)),
+            (5, MaxSegments::ThirtyTwo, Some(32)),
+            (6, MaxSegments::SixtyFour, Some(64)),
+            (7, MaxSegments::GreaterThan64, None),
+        ];
+        for (bits, variant, limit) in table {
+            assert_eq!(MaxSegments::from_bits(bits), variant);
+            assert_eq!(variant as u8, bits);
+            assert_eq!(variant.limit(), limit);
+        }
+        // Bits above the 3-bit field are ignored.
+        assert_eq!(MaxSegments::from_bits(0xF9), MaxSegments::Two);
+    }
+
+    #[test]
+    fn test_max_apdu_size_bits() {
+        for (bits, size) in [(0, 50), (1, 128), (2, 206), (3, 480), (4, 1024), (5, 1476)] {
+            let variant = MaxApduSize::from_bits(bits);
+            assert_eq!(variant as u8, bits);
+            assert_eq!(variant.size(), size);
+        }
+        // Reserved encodings fall back to the minimum, and the max-segments
+        // nibble sharing the octet is ignored.
+        assert_eq!(MaxApduSize::from_bits(0x0F), MaxApduSize::Up50);
+        assert_eq!(MaxApduSize::from_bits(0x65), MaxApduSize::Up1476);
     }
 
     #[test]
