@@ -16,7 +16,10 @@ use std::time::Duration;
 
 use bacnet_rs::{
     app::{
-        segmentation::{Segment, SegmentReceiver},
+        segmentation::{
+            plan_complex_ack, AckOutcome, ComplexAckPlan, ResponseLimits, Segment, SegmentAck,
+            SegmentReceiver,
+        },
         Apdu,
     },
     client::{
@@ -878,4 +881,88 @@ fn target_from_device_info_carries_capabilities() {
         })
     );
     assert_eq!(BacnetTarget::new(info.address).capabilities, None);
+}
+
+// ---------------------------------------------------------------------------
+// Server-side response segmentation
+// ---------------------------------------------------------------------------
+
+/// A device assembled from the library's server-side pieces returns a large
+/// response to the real client: `ResponseLimits` reads what the client
+/// accepts, `plan_complex_ack` decides to segment, and the resulting
+/// `SegmentSender` is driven by the client's SegmentACKs.
+#[test]
+fn server_side_planner_delivers_segmented_response_to_client() {
+    let object = ObjectIdentifier::new(ObjectType::AnalogValue, 7);
+    let (service_data, values) = large_read_property_response(object, 100);
+
+    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind device");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let addr = socket.local_addr().unwrap();
+
+    let device = thread::spawn(move || {
+        let mut buf = [0u8; 1500];
+        let (len, client) = socket.recv_from(&mut buf).expect("receive request");
+        let request = decode_apdu(&buf[..len]);
+        let invoke_id = match &request {
+            Apdu::ConfirmedRequest { invoke_id, .. } => *invoke_id,
+            other => panic!("expected ConfirmedRequest, got {other:?}"),
+        };
+
+        // This device can only transmit 50-octet APDUs.
+        let limits = ResponseLimits::from_request(&request, 50).expect("request limits");
+        let mut sender = match plan_complex_ack(service_data, limits, 8).expect("plan response") {
+            ComplexAckPlan::Segmented(sender) => sender,
+            ComplexAckPlan::Unsegmented(_) => panic!("response should need segmenting"),
+        };
+        let segment_count = sender.segment_count();
+
+        loop {
+            for segment in sender.window() {
+                let apdu = Apdu::ComplexAck {
+                    segmented: true,
+                    more_follows: segment.more_follows,
+                    invoke_id,
+                    sequence_number: Some(segment.sequence_number),
+                    proposed_window_size: Some(segment.proposed_window_size),
+                    service_choice: ConfirmedServiceChoice::ReadProperty,
+                    service_data: segment.data.to_vec(),
+                };
+                let frame = wrap_response(apdu);
+                assert!(frame.len() - 6 <= 50, "APDU exceeds the device limit");
+                socket.send_to(&frame, client).expect("send segment");
+            }
+
+            let (len, _) = socket.recv_from(&mut buf).expect("receive SegmentACK");
+            let ack = match decode_apdu(&buf[..len]) {
+                Apdu::SegmentAck {
+                    negative,
+                    server: false,
+                    sequence_number,
+                    window_size,
+                    ..
+                } => SegmentAck {
+                    negative,
+                    sequence_number,
+                    window_size,
+                },
+                other => panic!("expected a client SegmentAck, got {other:?}"),
+            };
+            if sender.acknowledge(ack).expect("valid ack") == AckOutcome::Complete {
+                break;
+            }
+        }
+
+        segment_count
+    });
+
+    let read = test_client()
+        .read_property(addr, object, PropertyIdentifier::PresentValue)
+        .expect("segmented read should succeed");
+    assert_eq!(read, values);
+
+    let segment_count = device.join().expect("device thread");
+    assert!(segment_count > 8, "{segment_count} segments");
 }
