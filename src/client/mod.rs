@@ -27,7 +27,10 @@ use alloc::{collections::BTreeMap as HashMap, string::String, vec::Vec};
 
 use crate::{
     app::{
-        segmentation::{Segment, SegmentReceiver},
+        segmentation::{
+            AckOutcome, Segment, SegmentAck, SegmentReceiver, SegmentSender,
+            CONFIRMED_REQUEST_SEGMENT_HEADER_LEN,
+        },
         Apdu, MaxApduSize, MaxSegments,
     },
     datalink::bip::BACNET_IP_PORT,
@@ -39,7 +42,7 @@ use crate::{
     object::{EngineeringUnits, ObjectIdentifier, ObjectType, PropertyIdentifier, Segmentation},
     property::{encode_property_value, PropertyValue},
     service::{
-        ConfirmedServiceChoice, IAmRequest, PropertyReference, PropertyResultValue,
+        AbortReason, ConfirmedServiceChoice, IAmRequest, PropertyReference, PropertyResultValue,
         ReadAccessResult, ReadAccessSpecification, ReadPropertyMultipleRequest,
         ReadPropertyMultipleResponse, ReadPropertyRequest, ReadPropertyResponse,
         UnconfirmedServiceChoice, WhoIsRequest, WritePropertyRequest,
@@ -60,10 +63,18 @@ const MAX_RESPONSE_SEGMENTS: usize = 64;
 /// SegmentACKs. A device proposing a smaller window gets the smaller one.
 const SEGMENT_WINDOW_SIZE: u8 = 16;
 
+/// Largest APDU the client itself sends or accepts (BACnet/IP).
+const LOCAL_MAX_APDU: usize = 1476;
+/// Octets of header in an unsegmented Confirmed-Request: PDU type and flags,
+/// max-segments/max-APDU, invoke ID and service choice.
+const CONFIRMED_REQUEST_HEADER_LEN: usize = 4;
+
 /// A frame recognised as belonging to the confirmed request in flight.
 enum ConfirmedResponse {
     /// The whole response: ComplexAck service data, or empty for a SimpleAck.
     Complete(Vec<u8>),
+    /// The device acknowledging segments of a segmented request.
+    SegmentAck(SegmentAck),
     /// One segment of a segmented ComplexAck.
     Segment {
         header: SegmentHeader,
@@ -83,9 +94,9 @@ struct SegmentHeader {
 pub struct BacnetClient {
     socket: UdpSocket,
     timeout: Duration,
-    /// Number of retries after an initial timeout (reserved for future use by
-    /// the request paths; not yet applied by the existing methods).
-    #[allow(dead_code)]
+    /// Number of times a window of a segmented request is retransmitted when
+    /// the device does not acknowledge it. Unsegmented requests do not yet
+    /// retry.
     retries: u8,
     /// Allocates invoke IDs for confirmed-request transactions.
     invoke_ids: InvokeIdAllocator,
@@ -124,11 +135,30 @@ pub struct DiscoveredRouter {
     pub networks: Vec<u16>,
 }
 
+/// What a device can receive, as it announces in its I-Am.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceCapabilities {
+    /// The device's `Max_APDU_Length_Accepted`, in octets.
+    pub max_apdu: u32,
+    /// The device's `Segmentation_Supported`.
+    pub segmentation: Segmentation,
+}
+
 /// Physical next hop plus an optional BACnet network-layer destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BacnetTarget {
     pub address: SocketAddr,
     pub route: Option<NetworkAddress>,
+    /// The device's receive limits, when known.
+    ///
+    /// With these the client sends a request that exceeds the device's maximum
+    /// APDU length as a segmented request, or fails with
+    /// [`ClientError::RequestTooLarge`] if the device cannot receive segments.
+    /// Without them (`None`) every request is sent unsegmented.
+    ///
+    /// A target converted from a [`DeviceInfo`] carries the values from the
+    /// device's I-Am.
+    pub capabilities: Option<DeviceCapabilities>,
 }
 
 impl BacnetTarget {
@@ -136,6 +166,7 @@ impl BacnetTarget {
         Self {
             address,
             route: None,
+            capabilities: None,
         }
     }
 
@@ -143,7 +174,19 @@ impl BacnetTarget {
         Self {
             address,
             route: Some(route),
+            capabilities: None,
         }
+    }
+
+    /// Record the device's maximum APDU length and segmentation support, so
+    /// that oversized requests are segmented (see
+    /// [`capabilities`](Self::capabilities)).
+    pub fn with_capabilities(mut self, max_apdu: u32, segmentation: Segmentation) -> Self {
+        self.capabilities = Some(DeviceCapabilities {
+            max_apdu,
+            segmentation,
+        });
+        self
     }
 }
 
@@ -158,6 +201,10 @@ impl From<&DeviceInfo> for BacnetTarget {
         Self {
             address: device.address,
             route: device.route.clone(),
+            capabilities: Some(DeviceCapabilities {
+                max_apdu: device.max_apdu,
+                segmentation: device.segmentation,
+            }),
         }
     }
 }
@@ -920,6 +967,10 @@ impl BacnetClient {
     /// typed [`ClientError`] if the device responds with Error/Reject/Abort or
     /// the request times out.
     ///
+    /// A request too large for the device's maximum APDU length is sent in
+    /// segments when the target's capabilities are known (see
+    /// [`BacnetTarget::capabilities`]).
+    ///
     /// A segmented ComplexAck is reassembled transparently: each window of
     /// segments is acknowledged with a SegmentACK and the complete service data
     /// is returned once the final segment arrives. The timeout then applies to
@@ -931,23 +982,31 @@ impl BacnetClient {
         service_data: &[u8],
     ) -> Result<Vec<u8>, ClientError> {
         let invoke_id = self.invoke_ids.next_id();
-        let apdu = Apdu::ConfirmedRequest {
-            segmented: false,
-            more_follows: false,
-            segmented_response_accepted: true,
-            max_segments: MAX_SEGMENTS_ACCEPTED,
-            max_response_size: MaxApduSize::Up1476,
-            invoke_id,
-            sequence_number: None,
-            proposed_window_size: None,
-            service_choice,
-            service_data: service_data.to_vec(),
-        };
 
-        let apdu_data = apdu.encode();
-        let bvlc_message = self.create_confirmed_frame(target, &apdu_data);
-
-        self.socket.send_to(&bvlc_message, target.address)?;
+        match Self::request_segment_size(target, service_data.len())? {
+            Some(segment_size) => self.send_segmented_request(
+                target,
+                invoke_id,
+                service_choice,
+                service_data,
+                segment_size,
+            )?,
+            None => {
+                let apdu = Apdu::ConfirmedRequest {
+                    segmented: false,
+                    more_follows: false,
+                    segmented_response_accepted: true,
+                    max_segments: MAX_SEGMENTS_ACCEPTED,
+                    max_response_size: MaxApduSize::Up1476,
+                    invoke_id,
+                    sequence_number: None,
+                    proposed_window_size: None,
+                    service_choice,
+                    service_data: service_data.to_vec(),
+                };
+                self.send_apdu(target, &apdu, true)?;
+            }
+        }
 
         // Wait for response
         let mut recv_buffer = [0u8; 1500];
@@ -955,21 +1014,8 @@ impl BacnetClient {
         let mut deadline = Instant::now() + self.timeout;
 
         while Instant::now() < deadline {
-            let len = match self.socket.recv_from(&mut recv_buffer) {
-                Ok((len, source)) if source == target.address => len,
-                Ok(_) => continue,
-                // A per-recv socket timeout is WouldBlock on Unix and TimedOut
-                // on Windows; both mean "nothing yet", so keep waiting until our
-                // own deadline elapses.
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    continue
-                }
-                Err(e) => return Err(e.into()),
+            let Some(len) = self.recv_from_target(target, &mut recv_buffer)? else {
+                continue;
             };
 
             // A matching Error/Reject/Abort surfaces as Err here; an unrelated
@@ -978,6 +1024,9 @@ impl BacnetClient {
                 match self.interpret_confirmed_response(&recv_buffer[..len], invoke_id)? {
                     Some(ConfirmedResponse::Complete(data)) => return Ok(data),
                     Some(ConfirmedResponse::Segment { header, data }) => (header, data),
+                    // A repeated acknowledgment of a segmented request that
+                    // has already been delivered in full.
+                    Some(ConfirmedResponse::SegmentAck(_)) => continue,
                     None => continue,
                 };
 
@@ -1001,13 +1050,7 @@ impl BacnetClient {
                 Err(abort_reason) => {
                     // The transfer cannot continue; tell the device so it
                     // stops sending, then report the same reason locally.
-                    let abort = Apdu::Abort {
-                        server: false,
-                        invoke_id,
-                        abort_reason,
-                    };
-                    self.send_apdu(target, &abort, false)?;
-                    return Err(ClientError::Abort(abort_reason));
+                    return Err(self.abort_transaction(target, invoke_id, abort_reason));
                 }
             };
 
@@ -1028,8 +1071,168 @@ impl BacnetClient {
         Err(ClientError::Timeout)
     }
 
-    fn create_confirmed_frame(&self, target: &BacnetTarget, apdu_data: &[u8]) -> Vec<u8> {
-        Self::create_apdu_frame(target, apdu_data, true)
+    /// Decide whether a request carrying `service_data_len` octets of service
+    /// data must be segmented for `target`, returning the service data to put
+    /// in each segment if so.
+    fn request_segment_size(
+        target: &BacnetTarget,
+        service_data_len: usize,
+    ) -> Result<Option<usize>, ClientError> {
+        // With the device's limits unknown there is nothing to size against.
+        let Some(capabilities) = target.capabilities else {
+            return Ok(None);
+        };
+
+        let max_apdu = (capabilities.max_apdu as usize).min(LOCAL_MAX_APDU);
+        let size = CONFIRMED_REQUEST_HEADER_LEN + service_data_len;
+        if size <= max_apdu {
+            return Ok(None);
+        }
+
+        let can_receive_segments = matches!(
+            capabilities.segmentation,
+            Segmentation::Both | Segmentation::Receive
+        );
+        let segment_size = max_apdu.saturating_sub(CONFIRMED_REQUEST_SEGMENT_HEADER_LEN);
+        if !can_receive_segments || segment_size == 0 {
+            return Err(ClientError::RequestTooLarge { size, max_apdu });
+        }
+        Ok(Some(segment_size))
+    }
+
+    /// Deliver a request as a series of segments, returning once the device
+    /// has acknowledged the last one. The caller then waits for the response
+    /// exactly as for an unsegmented request.
+    ///
+    /// The device is given the client timeout to acknowledge each window; a
+    /// window that goes unacknowledged is retransmitted up to the configured
+    /// number of retries before the request fails with
+    /// [`ClientError::Timeout`].
+    fn send_segmented_request(
+        &self,
+        target: &BacnetTarget,
+        invoke_id: u8,
+        service_choice: ConfirmedServiceChoice,
+        service_data: &[u8],
+        segment_size: usize,
+    ) -> Result<(), ClientError> {
+        let size = CONFIRMED_REQUEST_HEADER_LEN + service_data.len();
+        let mut sender = SegmentSender::new(
+            service_data.to_vec(),
+            segment_size,
+            SEGMENT_WINDOW_SIZE,
+            None,
+        )
+        .map_err(|_| ClientError::RequestTooLarge {
+            size,
+            max_apdu: segment_size + CONFIRMED_REQUEST_SEGMENT_HEADER_LEN,
+        })?;
+
+        let send_window = |sender: &SegmentSender| -> Result<(), ClientError> {
+            for segment in sender.window() {
+                let apdu = Apdu::ConfirmedRequest {
+                    segmented: true,
+                    more_follows: segment.more_follows,
+                    segmented_response_accepted: true,
+                    max_segments: MAX_SEGMENTS_ACCEPTED,
+                    max_response_size: MaxApduSize::Up1476,
+                    invoke_id,
+                    sequence_number: Some(segment.sequence_number),
+                    proposed_window_size: Some(segment.proposed_window_size),
+                    service_choice,
+                    service_data: segment.data.to_vec(),
+                };
+                self.send_apdu(target, &apdu, true)?;
+            }
+            Ok(())
+        };
+
+        let mut recv_buffer = [0u8; 1500];
+        send_window(&sender)?;
+        let mut deadline = Instant::now() + self.timeout;
+
+        loop {
+            if Instant::now() >= deadline {
+                if !sender.retry(self.retries) {
+                    return Err(ClientError::Timeout);
+                }
+                send_window(&sender)?;
+                deadline = Instant::now() + self.timeout;
+                continue;
+            }
+
+            let Some(len) = self.recv_from_target(target, &mut recv_buffer)? else {
+                continue;
+            };
+            let ack = match self.interpret_confirmed_response(&recv_buffer[..len], invoke_id)? {
+                Some(ConfirmedResponse::SegmentAck(ack)) => ack,
+                // A response before the request has been fully acknowledged is
+                // out of sequence for this transaction.
+                Some(ConfirmedResponse::Complete(_)) | Some(ConfirmedResponse::Segment { .. }) => {
+                    return Err(self.abort_transaction(
+                        target,
+                        invoke_id,
+                        AbortReason::InvalidApduInThisState,
+                    ));
+                }
+                None => continue,
+            };
+
+            match sender.acknowledge(ack) {
+                Ok(AckOutcome::Complete) => return Ok(()),
+                Ok(AckOutcome::Advanced) => send_window(&sender)?,
+                Ok(AckOutcome::Ignored) => {}
+                Err(abort_reason) => {
+                    return Err(self.abort_transaction(target, invoke_id, abort_reason));
+                }
+            }
+            deadline = Instant::now() + self.timeout;
+        }
+    }
+
+    /// Send an Abort for a transaction the client cannot continue, so the
+    /// device stops too, and return the error to report locally. A failure to
+    /// send the Abort takes precedence.
+    fn abort_transaction(
+        &self,
+        target: &BacnetTarget,
+        invoke_id: u8,
+        abort_reason: AbortReason,
+    ) -> ClientError {
+        let abort = Apdu::Abort {
+            server: false,
+            invoke_id,
+            abort_reason,
+        };
+        match self.send_apdu(target, &abort, false) {
+            Ok(()) => ClientError::Abort(abort_reason),
+            Err(error) => error,
+        }
+    }
+
+    /// Receive one datagram, returning its length if it came from `target`.
+    ///
+    /// `Ok(None)` means nothing usable arrived yet: either a datagram from
+    /// another peer, or the per-recv socket timeout (WouldBlock on Unix,
+    /// TimedOut on Windows). The caller keeps waiting until its own deadline.
+    fn recv_from_target(
+        &self,
+        target: &BacnetTarget,
+        buffer: &mut [u8],
+    ) -> Result<Option<usize>, ClientError> {
+        match self.socket.recv_from(buffer) {
+            Ok((len, source)) if source == target.address => Ok(Some(len)),
+            Ok(_) => Ok(None),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Wrap an encoded APDU in NPDU + BVLC framing addressed to `target`.
@@ -1174,6 +1377,8 @@ impl BacnetClient {
     ///   unsegmented ComplexAck (service data) or SimpleAck (empty),
     /// - `Ok(Some(ConfirmedResponse::Segment { .. }))` for one segment of a
     ///   matching segmented ComplexAck,
+    /// - `Ok(Some(ConfirmedResponse::SegmentAck(..)))` for the device's
+    ///   acknowledgment of segments of the request,
     /// - `Err(..)` when the device returned a matching Error / Reject / Abort,
     /// - `Ok(None)` when the frame is unrelated (wrong invoke ID, not a
     ///   response, or unparseable) and the caller should keep waiting.
@@ -1226,6 +1431,20 @@ impl BacnetClient {
             }
             Apdu::SimpleAck { invoke_id, .. } if invoke_id == expected_invoke_id => {
                 Ok(Some(ConfirmedResponse::Complete(Vec::new())))
+            }
+            // Only the server of the transaction acknowledges request segments.
+            Apdu::SegmentAck {
+                negative,
+                server: true,
+                invoke_id,
+                sequence_number,
+                window_size,
+            } if invoke_id == expected_invoke_id => {
+                Ok(Some(ConfirmedResponse::SegmentAck(SegmentAck {
+                    negative,
+                    sequence_number,
+                    window_size,
+                })))
             }
             Apdu::Error {
                 invoke_id,
@@ -1566,12 +1785,11 @@ mod tests {
 
     #[test]
     fn test_confirmed_request_to_routed_device_encodes_dnet_and_dadr() {
-        let client = test_client();
         let target = BacnetTarget::routed(
             "192.0.2.10:47808".parse().unwrap(),
             NetworkAddress::new(200, vec![5]),
         );
-        let frame = client.create_confirmed_frame(&target, &[0xAA, 0xBB]);
+        let frame = BacnetClient::create_apdu_frame(&target, &[0xAA, 0xBB], true);
 
         assert_eq!(frame[1], BVLC_ORIGINAL_UNICAST);
         let (npdu, npdu_len) = Npdu::decode(&frame[4..]).unwrap();
