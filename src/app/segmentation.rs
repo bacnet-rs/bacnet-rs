@@ -1,4 +1,4 @@
-//! Segmented message transfer (ASHRAE 135 clause 5.2 - 5.4).
+//! Segmented message transfer (ANSI/ASHRAE 135-2024 Clauses 5.2 - 5.4).
 //!
 //! A message too large for one APDU is sent as a series of segments, each
 //! carrying an 8-bit sequence number that wraps modulo 256. The receiver
@@ -8,8 +8,7 @@
 //! This module holds the protocol logic only. It performs no I/O and keeps no
 //! timers: the caller feeds it decoded segments, transmits the SegmentACKs it
 //! asks for, and is responsible for abandoning a transfer when no segment
-//! arrives within the segment timeout (four times `APDU_Segment_Timeout` on
-//! the receiving side).
+//! arrives within `Twait_for_seg`, four times `APDU_Segment_Timeout`.
 //!
 //! [`SegmentReceiver`] implements the receiving half, used by a client for a
 //! segmented ComplexACK (state `SEGMENTED_CONF`) and by a server for a
@@ -116,6 +115,8 @@ pub struct SegmentReceiver {
     initial_sequence_number: u8,
     /// Sequence number of the last segment received in order.
     last_sequence_number: u8,
+    /// Duplicates dropped without a reply since the last acknowledgment.
+    duplicate_count: u8,
     /// Number of segments stored so far.
     segments_received: usize,
     /// Most segments this receiver will store.
@@ -166,6 +167,7 @@ impl SegmentReceiver {
             actual_window_size,
             initial_sequence_number: 0,
             last_sequence_number: 0,
+            duplicate_count: 0,
             segments_received: 1,
             max_segments,
             data: first.data.to_vec(),
@@ -180,13 +182,21 @@ impl SegmentReceiver {
 
     /// Process a segment that follows the first one.
     ///
+    /// A segment that is not the next one expected is discarded. If it repeats
+    /// one already received in the current window it is dropped without a
+    /// reply, until as many duplicates as the window holds have arrived; then,
+    /// and for any other out-of-order segment, a negative acknowledgment names
+    /// the last segment received in order.
+    ///
+    /// Once the transfer is complete, any further segment is answered with a
+    /// repeat of the final acknowledgment, as a server does while it prepares
+    /// its response (Clause 5.4.5.3, DuplicateSegmentReceived).
+    ///
     /// # Errors
     ///
     /// [`AbortReason::BufferOverflow`] if the message has more segments than
     /// this receiver was created to accept.
     pub fn receive(&mut self, segment: Segment<'_>) -> Result<Received, AbortReason> {
-        // The sender repeats its last segments when our final acknowledgment
-        // was lost; acknowledge again without storing anything.
         if self.complete {
             return Ok(Received {
                 ack: Some(self.ack(false)),
@@ -195,13 +205,27 @@ impl SegmentReceiver {
         }
 
         if segment.sequence_number != self.last_sequence_number.wrapping_add(1) {
-            // Not the segment we are waiting for. Either way the sender is
-            // told where we are and restarts its window from there; only a
-            // genuine gap is reported as a negative acknowledgment.
-            let negative = !self.is_duplicate(segment.sequence_number);
+            // DuplicateSegmentReceived: Ndup, the number of duplicates dropped
+            // silently per window, equals the window size.
+            if self.is_duplicate(segment.sequence_number)
+                && self.duplicate_count < self.actual_window_size
+            {
+                self.duplicate_count += 1;
+                return Ok(Received {
+                    ack: None,
+                    complete: false,
+                });
+            }
+
+            // TooManyDuplicateSegmentsReceived or SegmentReceivedOutOfOrder.
+            // The sender restarts after the segment named here, so the window
+            // is counted from it again. (For too many duplicates the client
+            // state machine omits that reset while the server's has it; the
+            // server's wording is followed in both roles.)
             self.initial_sequence_number = self.last_sequence_number;
+            self.duplicate_count = 0;
             return Ok(Received {
-                ack: Some(self.ack(negative)),
+                ack: Some(self.ack(true)),
                 complete: false,
             });
         }
@@ -219,10 +243,13 @@ impl SegmentReceiver {
                 .wrapping_add(self.actual_window_size);
 
         let ack = if !segment.more_follows {
+            // The final segment is always acknowledged.
             self.complete = true;
+            self.initial_sequence_number = self.last_sequence_number;
             Some(self.ack(false))
         } else if end_of_window {
             self.initial_sequence_number = self.last_sequence_number;
+            self.duplicate_count = 0;
             Some(self.ack(false))
         } else {
             None
@@ -262,20 +289,17 @@ impl SegmentReceiver {
         }
     }
 
-    /// Whether `sequence_number` repeats a segment already received in the
-    /// current window, or one from the window just acknowledged (the
-    /// standard's `DuplicateInWindow`).
+    /// The standard's `DuplicateInWindow` (Clause 5.4.2.2): whether
+    /// `sequence_number` repeats a segment already received in the current,
+    /// still incomplete window.
     fn is_duplicate(&self, sequence_number: u8) -> bool {
-        let first = self.initial_sequence_number.wrapping_add(1);
-        let received_count = self.last_sequence_number.wrapping_sub(first);
+        // Segments received in order since the last acknowledgment.
+        let received_count = self
+            .last_sequence_number
+            .wrapping_sub(self.initial_sequence_number);
 
-        if received_count > self.actual_window_size {
-            false
-        } else if sequence_number.wrapping_sub(first) <= received_count {
-            true
-        } else {
-            received_count == 0 && first.wrapping_sub(sequence_number) <= self.actual_window_size
-        }
+        received_count != 0
+            && sequence_number.wrapping_sub(self.initial_sequence_number) <= received_count
     }
 }
 
@@ -333,7 +357,10 @@ impl SegmentSender {
     /// # Errors
     ///
     /// [`AbortReason::ApduTooLong`] if `segment_size` is zero or the message
-    /// needs more than `max_segments` segments.
+    /// needs more than `max_segments` segments. That is the reason a client
+    /// reports for a request it cannot send (Clause 5.4.4.1, CannotSend); a
+    /// server uses [`plan_complex_ack`], which reports the reason the standard
+    /// gives for responses.
     pub fn new(
         data: Vec<u8>,
         segment_size: usize,
@@ -377,7 +404,9 @@ impl SegmentSender {
     /// # Errors
     ///
     /// [`AbortReason::WindowSizeOutOfRange`] if the acknowledgment grants a
-    /// window size outside 1..=127.
+    /// window size outside 1..=127. The standard requires that range of the
+    /// receiver (Clause 20.1.6.5) but does not say what a sender does when it
+    /// is violated; aborting is this implementation's choice.
     pub fn acknowledge(&mut self, ack: SegmentAck) -> Result<AckOutcome, AbortReason> {
         if !(1..=MAX_WINDOW_SIZE).contains(&ack.window_size) {
             return Err(AbortReason::WindowSizeOutOfRange);
@@ -418,6 +447,17 @@ impl SegmentSender {
         }
         self.retry_count += 1;
         true
+    }
+
+    /// The standard's `SentAllSegments`: whether the current window reaches
+    /// the final segment, so that once the caller has transmitted
+    /// [`window`](SegmentSender::window) every segment has been sent at least
+    /// once.
+    ///
+    /// A client must accept the server's response from that point on, even if
+    /// the acknowledgment of the final segment never arrives (Clause 5.4.4.2).
+    pub fn sent_all_segments(&self) -> bool {
+        self.acknowledged + self.in_flight == self.segment_count
     }
 
     /// Whether every segment has been acknowledged.
@@ -510,8 +550,10 @@ pub enum ComplexAckPlan {
 /// The reason to send in an Abort PDU instead of the response:
 /// - [`AbortReason::SegmentationNotSupported`] if the response needs
 ///   segmenting and the client does not accept segmented responses.
-/// - [`AbortReason::ApduTooLong`] if it needs more segments than the client
+/// - [`AbortReason::BufferOverflow`] if it needs more segments than the client
 ///   accepts.
+///
+/// These are the reasons of Clause 5.4.5.3, CannotSendSegmentedComplexACK.
 pub fn plan_complex_ack(
     service_data: Vec<u8>,
     limits: ResponseLimits,
@@ -534,6 +576,7 @@ pub fn plan_complex_ack(
         limits.max_segments.limit(),
     )
     .map(ComplexAckPlan::Segmented)
+    .map_err(|_| AbortReason::BufferOverflow)
 }
 
 #[cfg(test)]
@@ -669,21 +712,93 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_in_current_window_gets_positive_ack() {
+    fn duplicate_in_window_matches_the_standards_examples() {
+        // Clause 5.4.2.2, with ActualWindowSize 4: one segment received (1)
+        // since the last acknowledgment (0).
+        let (mut receiver, _) = SegmentReceiver::start(segment(0, true, &[]), 4, 64).unwrap();
+        receiver.receive(segment(1, true, &[])).unwrap();
+
+        assert!(receiver.is_duplicate(0));
+        assert!(receiver.is_duplicate(1));
+        assert!(!receiver.is_duplicate(2));
+        assert!(!receiver.is_duplicate(3));
+    }
+
+    #[test]
+    fn nothing_is_a_duplicate_before_the_window_has_a_segment() {
+        // receivedCount is zero: step (2) of DuplicateInWindow.
+        let (receiver, _) = SegmentReceiver::start(segment(0, true, &[]), 4, 64).unwrap();
+        for seq in [0u8, 1, 2, 255] {
+            assert!(!receiver.is_duplicate(seq));
+        }
+    }
+
+    #[test]
+    fn duplicate_in_current_window_is_dropped_silently() {
         let (mut receiver, _) = SegmentReceiver::start(segment(0, true, &[0]), 4, 64).unwrap();
         receiver.receive(segment(1, true, &[1])).unwrap();
         receiver.receive(segment(2, true, &[2])).unwrap();
 
+        // No acknowledgment: the window is not complete yet.
         let received = receiver.receive(segment(1, true, &[0xFF])).unwrap();
-        assert_eq!(received.ack, positive(2, 4));
+        assert_eq!(received.ack, None);
+        assert!(!received.complete);
 
-        receiver.receive(segment(3, false, &[3])).unwrap();
+        // The window still closes where it would have: 0 + 4.
+        assert_eq!(receiver.receive(segment(3, true, &[3])).unwrap().ack, None);
+        assert_eq!(
+            receiver.receive(segment(4, false, &[4])).unwrap().ack,
+            positive(4, 4)
+        );
         // The duplicate's payload was discarded.
-        assert_eq!(receiver.into_data(), Some(vec![0, 1, 2, 3]));
+        assert_eq!(receiver.into_data(), Some(vec![0, 1, 2, 3, 4]));
     }
 
     #[test]
-    fn duplicate_from_previous_window_gets_positive_ack() {
+    fn too_many_duplicates_get_a_negative_ack() {
+        let (mut receiver, _) = SegmentReceiver::start(segment(0, true, &[]), 3, 64).unwrap();
+        receiver.receive(segment(1, true, &[])).unwrap();
+        receiver.receive(segment(2, true, &[])).unwrap();
+
+        // Ndup equals the window size: three duplicates are dropped silently.
+        for _ in 0..3 {
+            assert_eq!(receiver.receive(segment(1, true, &[])).unwrap().ack, None);
+        }
+        // The fourth is answered, and the count starts again.
+        assert_eq!(
+            receiver.receive(segment(1, true, &[])).unwrap().ack,
+            negative(2, 3)
+        );
+
+        // The window is now counted from 2, so it closes at 5.
+        assert_eq!(receiver.receive(segment(3, true, &[])).unwrap().ack, None);
+        assert_eq!(receiver.receive(segment(4, true, &[])).unwrap().ack, None);
+        assert_eq!(
+            receiver.receive(segment(5, true, &[])).unwrap().ack,
+            positive(5, 3)
+        );
+    }
+
+    #[test]
+    fn duplicate_count_restarts_with_each_window() {
+        let (mut receiver, _) = SegmentReceiver::start(segment(0, true, &[]), 2, 64).unwrap();
+        receiver.receive(segment(1, true, &[])).unwrap();
+        // Two duplicates use up the allowance of this window...
+        assert_eq!(receiver.receive(segment(1, true, &[])).unwrap().ack, None);
+        assert_eq!(receiver.receive(segment(1, true, &[])).unwrap().ack, None);
+        // ...which is closed by segment 2.
+        assert_eq!(
+            receiver.receive(segment(2, true, &[])).unwrap().ack,
+            positive(2, 2)
+        );
+
+        // The next window has its own allowance.
+        receiver.receive(segment(3, true, &[])).unwrap();
+        assert_eq!(receiver.receive(segment(3, true, &[])).unwrap().ack, None);
+    }
+
+    #[test]
+    fn segment_from_an_acknowledged_window_gets_a_negative_ack() {
         let (mut receiver, _) = SegmentReceiver::start(segment(0, true, &[]), 4, 64).unwrap();
         for seq in 1..=4u8 {
             receiver.receive(segment(seq, true, &[])).unwrap();
@@ -691,9 +806,10 @@ mod tests {
         // Window 1-4 was acknowledged; 5 opens the next one.
         receiver.receive(segment(5, true, &[])).unwrap();
 
-        // The sender missed our ack and repeats segment 3.
+        // The sender missed our ack and repeats segment 3. That is outside
+        // the current window, so it is reported with where we are.
         let received = receiver.receive(segment(3, true, &[])).unwrap();
-        assert_eq!(received.ack, positive(5, 4));
+        assert_eq!(received.ack, negative(5, 4));
     }
 
     #[test]
@@ -826,6 +942,27 @@ mod tests {
         assert_eq!(sender.acknowledge(ack_for(9, 4)), Ok(AckOutcome::Complete));
         assert!(sender.is_complete());
         assert_eq!(sender.window().count(), 0);
+    }
+
+    #[test]
+    fn sender_reports_when_all_segments_have_been_sent() {
+        // Ten segments, window of four.
+        let mut sender = SegmentSender::new(vec![0; 100], 10, 4, None).unwrap();
+        assert!(!sender.sent_all_segments());
+        sender.acknowledge(ack_for(0, 4)).unwrap(); // window 1-4
+        assert!(!sender.sent_all_segments());
+        sender.acknowledge(ack_for(4, 4)).unwrap(); // window 5-8
+        assert!(!sender.sent_all_segments());
+        sender.acknowledge(ack_for(8, 4)).unwrap(); // window 9
+        assert!(sender.sent_all_segments());
+        assert!(!sender.is_complete());
+        sender.acknowledge(ack_for(9, 4)).unwrap();
+        assert!(sender.sent_all_segments());
+
+        // A single-segment message is all sent from the start.
+        assert!(SegmentSender::new(vec![0; 5], 10, 4, None)
+            .unwrap()
+            .sent_all_segments());
     }
 
     #[test]
@@ -1079,7 +1216,7 @@ mod tests {
         assert!(plan_complex_ack(vec![7; 180], four, 4).is_ok());
         assert_eq!(
             plan_complex_ack(vec![7; 181], four, 4).unwrap_err(),
-            AbortReason::ApduTooLong
+            AbortReason::BufferOverflow
         );
 
         // A client that states no bound is not limited.

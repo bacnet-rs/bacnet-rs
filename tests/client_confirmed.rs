@@ -711,7 +711,7 @@ fn segmented_request_is_retransmitted_when_unacknowledged() {
 
     let client = BacnetClient::builder()
         .local_addr("127.0.0.1")
-        .timeout(Duration::from_millis(300))
+        .segment_timeout(Duration::from_millis(300))
         .retries(1)
         .build()
         .expect("build client");
@@ -736,7 +736,7 @@ fn segmented_request_times_out_after_retries() {
 
     let client = BacnetClient::builder()
         .local_addr("127.0.0.1")
-        .timeout(Duration::from_millis(150))
+        .segment_timeout(Duration::from_millis(150))
         .retries(2)
         .build()
         .expect("build client");
@@ -965,4 +965,269 @@ fn server_side_planner_delivers_segmented_response_to_client() {
 
     let segment_count = device.join().expect("device thread");
     assert!(segment_count > 8, "{segment_count} segments");
+}
+
+// ---------------------------------------------------------------------------
+// Transaction state machine details (Clause 5.4.4)
+// ---------------------------------------------------------------------------
+
+/// A device socket with a generous read timeout, for hand-scripted exchanges.
+fn scripted_device() -> (UdpSocket, SocketAddr) {
+    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind device");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let addr = socket.local_addr().unwrap();
+    (socket, addr)
+}
+
+/// One segment of a segmented ReadProperty ComplexAck.
+fn response_segment(invoke_id: u8, sequence_number: u8, more_follows: bool, data: &[u8]) -> Apdu {
+    Apdu::ComplexAck {
+        segmented: true,
+        more_follows,
+        invoke_id,
+        sequence_number: Some(sequence_number),
+        proposed_window_size: Some(4),
+        service_choice: ConfirmedServiceChoice::ReadProperty,
+        service_data: data.to_vec(),
+    }
+}
+
+/// AWAIT_CONFIRMATION, TimeoutUnsegmented: a request that gets no response is
+/// sent again, with the same invoke ID.
+#[test]
+fn unanswered_request_is_retried() {
+    let object = ObjectIdentifier::new(ObjectType::AnalogValue, 1);
+    let (socket, addr) = scripted_device();
+
+    let device = thread::spawn(move || {
+        let mut buf = [0u8; 1500];
+        // The first transmission is lost; only the second is answered.
+        let (len, _) = socket.recv_from(&mut buf).expect("first transmission");
+        let (first_id, _) = parse_confirmed_request(&buf[..len]);
+        let (len, client) = socket.recv_from(&mut buf).expect("retransmission");
+        let (second_id, _) = parse_confirmed_request(&buf[..len]);
+
+        let ack = read_property_ack(second_id, object, PropertyValue::Real(4.5));
+        socket.send_to(&wrap_response(ack), client).unwrap();
+        (first_id, second_id)
+    });
+
+    let client = BacnetClient::builder()
+        .local_addr("127.0.0.1")
+        .timeout(Duration::from_millis(300))
+        .retries(1)
+        .build()
+        .expect("build client");
+    let values = client
+        .read_property(addr, object, PropertyIdentifier::PresentValue)
+        .expect("the retransmission should be answered");
+    assert_eq!(values, vec![PropertyValue::Real(4.5)]);
+
+    let (first_id, second_id) = device.join().expect("device thread");
+    assert_eq!(first_id, second_id, "a retry keeps its invoke ID");
+}
+
+/// FinalTimeout: the request is sent once plus the configured retries.
+#[test]
+fn unanswered_request_times_out_after_retries() {
+    let object = ObjectIdentifier::new(ObjectType::AnalogValue, 1);
+    let (socket, addr) = silent_device();
+
+    let client = BacnetClient::builder()
+        .local_addr("127.0.0.1")
+        .timeout(Duration::from_millis(150))
+        .retries(2)
+        .build()
+        .expect("build client");
+    let err = client
+        .read_property(addr, object, PropertyIdentifier::PresentValue)
+        .expect_err("an unresponsive device must time out");
+    assert!(matches!(err, ClientError::Timeout), "got {err:?}");
+
+    socket.set_nonblocking(true).unwrap();
+    let mut buf = [0u8; 1500];
+    let mut transmissions = 0;
+    while socket.recv_from(&mut buf).is_ok() {
+        transmissions += 1;
+    }
+    assert_eq!(transmissions, 3);
+}
+
+/// SEGMENTED_REQUEST with SentAllSegments: once every segment has been sent,
+/// the response is accepted even though the final SegmentACK never arrived.
+#[test]
+fn response_is_accepted_when_final_segment_ack_is_lost() {
+    let object = ObjectIdentifier::new(ObjectType::AnalogValue, 1);
+    let (socket, addr) = scripted_device();
+
+    let device = thread::spawn(move || {
+        let mut buf = [0u8; 1500];
+        let mut receiver: Option<SegmentReceiver> = None;
+        loop {
+            let (len, client) = socket.recv_from(&mut buf).expect("receive segment");
+            let (invoke_id, segment_fields, data) = match decode_apdu(&buf[..len]) {
+                Apdu::ConfirmedRequest {
+                    more_follows,
+                    invoke_id,
+                    sequence_number: Some(sequence_number),
+                    proposed_window_size: Some(proposed_window_size),
+                    service_data,
+                    ..
+                } => (
+                    invoke_id,
+                    (sequence_number, proposed_window_size, more_follows),
+                    service_data,
+                ),
+                other => panic!("expected a request segment, got {other:?}"),
+            };
+            let segment = Segment {
+                sequence_number: segment_fields.0,
+                proposed_window_size: segment_fields.1,
+                more_follows: segment_fields.2,
+                data: &data,
+            };
+            let received = match receiver.as_mut() {
+                Some(active) => active.receive(segment).unwrap(),
+                None => {
+                    let (started, received) = SegmentReceiver::start(segment, 16, 1000).unwrap();
+                    receiver = Some(started);
+                    received
+                }
+            };
+
+            if received.complete {
+                // The final SegmentACK is "lost": answer straight away.
+                let simple_ack = Apdu::SimpleAck {
+                    invoke_id,
+                    service_choice: ConfirmedServiceChoice::WriteProperty as u8,
+                };
+                socket.send_to(&wrap_response(simple_ack), client).unwrap();
+                break;
+            }
+            if let Some(ack) = received.ack {
+                socket
+                    .send_to(&wrap_response(ack.to_apdu(invoke_id, true)), client)
+                    .unwrap();
+            }
+        }
+    });
+
+    test_client()
+        .write_property(
+            small_apdu_target(addr, Segmentation::Both),
+            object,
+            PropertyIdentifier::PresentValue,
+            &large_value(),
+            None,
+        )
+        .expect("the response completes the transaction without the last SegmentACK");
+    device.join().expect("device thread");
+}
+
+/// SEGMENTED_CONF, UnexpectedPDU_Received: anything but a further segment or
+/// an Abort ends a segmented response with an Abort from the client.
+#[test]
+fn unexpected_pdu_during_segmented_response_aborts() {
+    let object = ObjectIdentifier::new(ObjectType::AnalogValue, 1);
+    let (socket, addr) = scripted_device();
+
+    let device = thread::spawn(move || {
+        let mut buf = [0u8; 1500];
+        let (len, client) = socket.recv_from(&mut buf).expect("receive request");
+        let (invoke_id, _) = parse_confirmed_request(&buf[..len]);
+
+        let first = response_segment(invoke_id, 0, true, &[1, 2, 3]);
+        socket.send_to(&wrap_response(first), client).unwrap();
+        let (len, _) = socket.recv_from(&mut buf).expect("receive SegmentACK");
+        assert!(matches!(decode_apdu(&buf[..len]), Apdu::SegmentAck { .. }));
+
+        // A SimpleAck in the middle of the segmented response.
+        let simple_ack = Apdu::SimpleAck {
+            invoke_id,
+            service_choice: ConfirmedServiceChoice::ReadProperty as u8,
+        };
+        socket.send_to(&wrap_response(simple_ack), client).unwrap();
+
+        let (len, _) = socket.recv_from(&mut buf).expect("receive Abort");
+        decode_apdu(&buf[..len])
+    });
+
+    let err = test_client()
+        .read_property(addr, object, PropertyIdentifier::PresentValue)
+        .expect_err("the transaction must be aborted");
+    assert!(
+        matches!(err, ClientError::Abort(AbortReason::InvalidApduInThisState)),
+        "got {err:?}"
+    );
+
+    match device.join().expect("device thread") {
+        Apdu::Abort {
+            server,
+            abort_reason,
+            ..
+        } => {
+            assert!(!server);
+            assert_eq!(abort_reason, AbortReason::InvalidApduInThisState);
+        }
+        other => panic!("expected Abort, got {other:?}"),
+    }
+}
+
+/// SEGMENTED_CONF, DuplicateSegmentReceived: a repeat of a segment already
+/// received in the current window is dropped without any acknowledgment.
+#[test]
+fn duplicate_response_segment_is_dropped_silently() {
+    let object = ObjectIdentifier::new(ObjectType::AnalogValue, 1);
+    let (service_data, values) = large_read_property_response(object, 20);
+    let (socket, addr) = scripted_device();
+
+    let device = thread::spawn(move || {
+        let mut buf = [0u8; 1500];
+        let (len, client) = socket.recv_from(&mut buf).expect("receive request");
+        let (invoke_id, _) = parse_confirmed_request(&buf[..len]);
+
+        // Five segments; the window of four closes with the last one.
+        let size = service_data.len().div_ceil(5);
+        let chunks: Vec<&[u8]> = service_data.chunks(size).collect();
+        assert_eq!(chunks.len(), 5);
+        let send = |index: usize| {
+            let apdu = response_segment(invoke_id, index as u8, index < 4, chunks[index]);
+            socket.send_to(&wrap_response(apdu), client).unwrap();
+        };
+
+        send(0);
+        let (len, _) = socket.recv_from(&mut buf).expect("ack of first segment");
+        let mut replies = vec![decode_apdu(&buf[..len])];
+
+        // Segment 2 goes out twice.
+        for index in [1, 2, 2, 3, 4] {
+            send(index);
+        }
+        let (len, _) = socket.recv_from(&mut buf).expect("final ack");
+        replies.push(decode_apdu(&buf[..len]));
+
+        // Nothing else was sent in between or afterwards.
+        socket
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        assert!(
+            socket.recv_from(&mut buf).is_err(),
+            "unexpected extra reply"
+        );
+        (invoke_id, replies)
+    });
+
+    let read = test_client()
+        .read_property(addr, object, PropertyIdentifier::PresentValue)
+        .expect("the duplicate must not disturb the transfer");
+    assert_eq!(read, values);
+
+    let (invoke_id, replies) = device.join().expect("device thread");
+    let actual: Vec<Vec<u8>> = replies.iter().map(Apdu::encode).collect();
+    assert_eq!(
+        actual,
+        vec![ack(false, invoke_id, 0, 4), ack(false, invoke_id, 4, 4)]
+    );
 }
