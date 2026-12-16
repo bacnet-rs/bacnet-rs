@@ -332,7 +332,7 @@ impl SegmentSender {
     ///
     /// # Errors
     ///
-    /// [`AbortReason::BufferOverflow`] if `segment_size` is zero or the message
+    /// [`AbortReason::ApduTooLong`] if `segment_size` is zero or the message
     /// needs more than `max_segments` segments.
     pub fn new(
         data: Vec<u8>,
@@ -341,12 +341,12 @@ impl SegmentSender {
         max_segments: Option<usize>,
     ) -> Result<Self, AbortReason> {
         if segment_size == 0 {
-            return Err(AbortReason::BufferOverflow);
+            return Err(AbortReason::ApduTooLong);
         }
         // An empty message still occupies one (empty) segment.
         let segment_count = data.len().div_ceil(segment_size).max(1);
         if max_segments.is_some_and(|limit| segment_count > limit) {
-            return Err(AbortReason::BufferOverflow);
+            return Err(AbortReason::ApduTooLong);
         }
 
         Ok(Self {
@@ -510,7 +510,7 @@ pub enum ComplexAckPlan {
 /// The reason to send in an Abort PDU instead of the response:
 /// - [`AbortReason::SegmentationNotSupported`] if the response needs
 ///   segmenting and the client does not accept segmented responses.
-/// - [`AbortReason::BufferOverflow`] if it needs more segments than the client
+/// - [`AbortReason::ApduTooLong`] if it needs more segments than the client
 ///   accepts.
 pub fn plan_complex_ack(
     service_data: Vec<u8>,
@@ -907,11 +907,11 @@ mod tests {
         assert!(SegmentSender::new(vec![0; 100], 10, 4, Some(10)).is_ok());
         assert_eq!(
             SegmentSender::new(vec![0; 101], 10, 4, Some(10)).unwrap_err(),
-            AbortReason::BufferOverflow
+            AbortReason::ApduTooLong
         );
         assert_eq!(
             SegmentSender::new(vec![0; 10], 0, 4, None).unwrap_err(),
-            AbortReason::BufferOverflow
+            AbortReason::ApduTooLong
         );
     }
 
@@ -1079,7 +1079,7 @@ mod tests {
         assert!(plan_complex_ack(vec![7; 180], four, 4).is_ok());
         assert_eq!(
             plan_complex_ack(vec![7; 181], four, 4).unwrap_err(),
-            AbortReason::BufferOverflow
+            AbortReason::ApduTooLong
         );
 
         // A client that states no bound is not limited.
