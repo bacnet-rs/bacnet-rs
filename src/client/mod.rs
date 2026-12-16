@@ -12,7 +12,9 @@ mod config;
 mod error;
 mod transaction;
 
-pub use config::{ClientBuilder, ClientConfig, DEFAULT_HOST, DEFAULT_TIMEOUT};
+pub use config::{
+    ClientBuilder, ClientConfig, DEFAULT_HOST, DEFAULT_SEGMENT_TIMEOUT, DEFAULT_TIMEOUT,
+};
 pub use error::ClientError;
 
 use transaction::InvokeIdAllocator;
@@ -44,7 +46,7 @@ use crate::{
     service::{
         AbortReason, ConfirmedServiceChoice, IAmRequest, PropertyReference, PropertyResultValue,
         ReadAccessResult, ReadAccessSpecification, ReadPropertyMultipleRequest,
-        ReadPropertyMultipleResponse, ReadPropertyRequest, ReadPropertyResponse,
+        ReadPropertyMultipleResponse, ReadPropertyRequest, ReadPropertyResponse, RejectReason,
         UnconfirmedServiceChoice, WhoIsRequest, WritePropertyRequest,
     },
 };
@@ -69,17 +71,24 @@ const LOCAL_MAX_APDU: usize = 1476;
 /// max-segments/max-APDU, invoke ID and service choice.
 const CONFIRMED_REQUEST_HEADER_LEN: usize = 4;
 
-/// A frame recognised as belonging to the confirmed request in flight.
+/// A PDU recognised as belonging to the confirmed request in flight. What it
+/// means depends on the state of the transaction (Clause 5.4.4).
 enum ConfirmedResponse {
     /// The whole response: ComplexAck service data, or empty for a SimpleAck.
     Complete(Vec<u8>),
-    /// The device acknowledging segments of a segmented request.
-    SegmentAck(SegmentAck),
     /// One segment of a segmented ComplexAck.
     Segment {
         header: SegmentHeader,
         data: Vec<u8>,
     },
+    /// The device acknowledging segments of a segmented request.
+    SegmentAck(SegmentAck),
+    /// An Error PDU.
+    Error { class: u32, code: u32 },
+    /// A Reject PDU.
+    Reject(RejectReason),
+    /// An Abort PDU sent by the server.
+    Abort(AbortReason),
 }
 
 /// Segmentation fields from the header of a segmented ComplexAck.
@@ -89,14 +98,27 @@ struct SegmentHeader {
     more_follows: bool,
 }
 
+impl SegmentHeader {
+    /// The segment these fields describe, carrying `data`.
+    fn segment<'a>(&self, data: &'a [u8]) -> Segment<'a> {
+        Segment {
+            sequence_number: self.sequence_number,
+            proposed_window_size: self.proposed_window_size,
+            more_follows: self.more_follows,
+            data,
+        }
+    }
+}
+
 /// High-level BACnet client for device communication
 #[cfg(feature = "std")]
 pub struct BacnetClient {
     socket: UdpSocket,
     timeout: Duration,
-    /// Number of times a window of a segmented request is retransmitted when
-    /// the device does not acknowledge it. Unsegmented requests do not yet
-    /// retry.
+    /// How long to wait for a SegmentACK (`APDU_Segment_Timeout`).
+    segment_timeout: Duration,
+    /// `Number_Of_APDU_Retries`: retransmissions of an unanswered request,
+    /// and of an unacknowledged window of segments.
     retries: u8,
     /// Allocates invoke IDs for confirmed-request transactions.
     invoke_ids: InvokeIdAllocator,
@@ -265,11 +287,12 @@ impl BacnetClient {
     /// type implementing [`ToSocketAddrs`]).
     pub fn new_with_local_addr<A: ToSocketAddrs>(addr: A) -> Result<Self, ClientError> {
         let socket = UdpSocket::bind(addr)?;
-        socket.set_read_timeout(Some(DEFAULT_TIMEOUT))?;
+        socket.set_read_timeout(Some(DEFAULT_TIMEOUT.min(DEFAULT_SEGMENT_TIMEOUT)))?;
 
         Ok(Self {
             socket,
             timeout: DEFAULT_TIMEOUT,
+            segment_timeout: DEFAULT_SEGMENT_TIMEOUT,
             retries: 0,
             invoke_ids: InvokeIdAllocator::new(),
         })
@@ -294,11 +317,13 @@ impl BacnetClient {
     /// UDP socket.
     pub(crate) fn from_config(config: ClientConfig) -> Result<Self, ClientError> {
         let socket = UdpSocket::bind(config.bind_addr())?;
-        socket.set_read_timeout(Some(config.timeout))?;
+        // A blocked receive must wake in time for whichever timer is shorter.
+        socket.set_read_timeout(Some(config.timeout.min(config.segment_timeout)))?;
 
         Ok(Self {
             socket,
             timeout: config.timeout,
+            segment_timeout: config.segment_timeout,
             retries: config.retries,
             invoke_ids: InvokeIdAllocator::new(),
         })
@@ -1002,14 +1027,16 @@ impl BacnetClient {
     /// typed [`ClientError`] if the device responds with Error/Reject/Abort or
     /// the request times out.
     ///
-    /// A request too large for the device's maximum APDU length is sent in
-    /// segments when the target's capabilities are known (see
-    /// [`BacnetTarget::capabilities`]).
+    /// This is the client transaction state machine of Clause 5.4.4:
     ///
-    /// A segmented ComplexAck is reassembled transparently: each window of
-    /// segments is acknowledged with a SegmentACK and the complete service data
-    /// is returned once the final segment arrives. The timeout then applies to
-    /// the wait for each further segment rather than to the whole response.
+    /// - A request too large for the device's maximum APDU length is sent in
+    ///   segments when the target's capabilities are known (see
+    ///   [`BacnetTarget::capabilities`]).
+    /// - A request that gets no response within the timeout is sent again, up
+    ///   to the configured number of retries, with the same invoke ID.
+    /// - A segmented ComplexAck is reassembled: each window of segments is
+    ///   acknowledged with a SegmentACK and the complete service data is
+    ///   returned once the final segment arrives.
     fn send_confirmed_request(
         &self,
         target: &BacnetTarget,
@@ -1017,93 +1044,170 @@ impl BacnetClient {
         service_data: &[u8],
     ) -> Result<Vec<u8>, ClientError> {
         let invoke_id = self.invoke_ids.next_id();
+        let segment_size = Self::request_segment_size(target, service_data.len())?;
+        let mut retry_count = 0;
 
-        match Self::request_segment_size(target, service_data.len())? {
-            Some(segment_size) => self.send_segmented_request(
-                target,
-                invoke_id,
-                service_choice,
-                service_data,
-                segment_size,
-            )?,
-            None => {
-                let apdu = Apdu::ConfirmedRequest {
-                    segmented: false,
-                    more_follows: false,
-                    segmented_response_accepted: true,
-                    max_segments: MAX_SEGMENTS_ACCEPTED,
-                    max_response_size: MaxApduSize::Up1476,
+        loop {
+            // A response can already arrive while the last request segments
+            // are awaiting their acknowledgment.
+            let early_response = match segment_size {
+                Some(segment_size) => self.send_segmented_request(
+                    target,
                     invoke_id,
-                    sequence_number: None,
-                    proposed_window_size: None,
                     service_choice,
-                    service_data: service_data.to_vec(),
-                };
-                self.send_apdu(target, &apdu, true)?;
-            }
-        }
-
-        // Wait for response
-        let mut recv_buffer = [0u8; 1500];
-        let mut receiver: Option<SegmentReceiver> = None;
-        let mut deadline = Instant::now() + self.timeout;
-
-        while Instant::now() < deadline {
-            let Some(len) = self.recv_from_target(target, &mut recv_buffer)? else {
-                continue;
-            };
-
-            // A matching Error/Reject/Abort surfaces as Err here; an unrelated
-            // frame yields None so we keep waiting.
-            let (segment_header, data) =
-                match self.interpret_confirmed_response(&recv_buffer[..len], invoke_id)? {
-                    Some(ConfirmedResponse::Complete(data)) => return Ok(data),
-                    Some(ConfirmedResponse::Segment { header, data }) => (header, data),
-                    // A repeated acknowledgment of a segmented request that
-                    // has already been delivered in full.
-                    Some(ConfirmedResponse::SegmentAck(_)) => continue,
-                    None => continue,
-                };
-
-            let segment = Segment {
-                sequence_number: segment_header.sequence_number,
-                proposed_window_size: segment_header.proposed_window_size,
-                more_follows: segment_header.more_follows,
-                data: &data,
-            };
-            let outcome = match receiver.as_mut() {
-                Some(active) => active.receive(segment),
-                None => SegmentReceiver::start(segment, SEGMENT_WINDOW_SIZE, MAX_RESPONSE_SEGMENTS)
-                    .map(|(started, received)| {
-                        receiver = Some(started);
-                        received
-                    }),
-            };
-
-            let received = match outcome {
-                Ok(received) => received,
-                Err(abort_reason) => {
-                    // The transfer cannot continue; tell the device so it
-                    // stops sending, then report the same reason locally.
-                    return Err(self.abort_transaction(target, invoke_id, abort_reason));
+                    service_data,
+                    segment_size,
+                )?,
+                None => {
+                    let apdu = Apdu::ConfirmedRequest {
+                        segmented: false,
+                        more_follows: false,
+                        segmented_response_accepted: true,
+                        max_segments: MAX_SEGMENTS_ACCEPTED,
+                        max_response_size: MaxApduSize::Up1476,
+                        invoke_id,
+                        sequence_number: None,
+                        proposed_window_size: None,
+                        service_choice,
+                        service_data: service_data.to_vec(),
+                    };
+                    self.send_apdu(target, &apdu, true)?;
+                    None
                 }
             };
 
-            if let Some(ack) = received.ack {
-                self.send_apdu(target, &ack.to_apdu(invoke_id, false), false)?;
+            match self.await_confirmation(target, invoke_id, early_response)? {
+                Some(response_data) => return Ok(response_data),
+                // TimeoutUnsegmented / TimeoutSegmented: send it all again.
+                None if retry_count < self.retries => retry_count += 1,
+                // FinalTimeout.
+                None => return Err(ClientError::Timeout),
             }
-            if received.complete {
-                return Ok(receiver
-                    .take()
-                    .and_then(SegmentReceiver::into_data)
-                    .unwrap_or_default());
-            }
-
-            // Every segment restarts the wait for the next one.
-            deadline = Instant::now() + self.timeout;
         }
+    }
 
-        Err(ClientError::Timeout)
+    /// Wait for the response to a request that has been sent in full.
+    ///
+    /// Covers the states AWAIT_CONFIRMATION and, once the first segment of a
+    /// segmented ComplexAck arrives, SEGMENTED_CONF. `first` is a response
+    /// that arrived while the request was still being acknowledged.
+    ///
+    /// Returns `Ok(None)` if nothing at all arrived within the timeout, which
+    /// lets the caller retry the request. Once a segmented response has
+    /// started there is no retry: a gap longer than four segment timeouts
+    /// fails with [`ClientError::Timeout`].
+    fn await_confirmation(
+        &self,
+        target: &BacnetTarget,
+        invoke_id: u8,
+        first: Option<ConfirmedResponse>,
+    ) -> Result<Option<Vec<u8>>, ClientError> {
+        let mut recv_buffer = [0u8; 1500];
+        let mut pending = first;
+        let mut receiver: Option<SegmentReceiver> = None;
+        let mut deadline = Instant::now() + self.timeout;
+
+        loop {
+            let response = match pending.take() {
+                Some(response) => response,
+                None => {
+                    if Instant::now() >= deadline {
+                        return match receiver {
+                            Some(_) => Err(ClientError::Timeout),
+                            None => Ok(None),
+                        };
+                    }
+                    let Some(len) = self.recv_from_target(target, &mut recv_buffer)? else {
+                        continue;
+                    };
+                    match Self::interpret_confirmed_response(&recv_buffer[..len], invoke_id) {
+                        Some(response) => response,
+                        None => continue,
+                    }
+                }
+            };
+
+            // SEGMENTED_CONF: only further segments, or an Abort, are expected.
+            if let Some(active) = receiver.as_mut() {
+                let received = match response {
+                    ConfirmedResponse::Segment { header, data } => {
+                        match active.receive(header.segment(&data)) {
+                            Ok(received) => received,
+                            Err(abort_reason) => {
+                                return Err(self.abort_transaction(
+                                    target,
+                                    invoke_id,
+                                    abort_reason,
+                                ));
+                            }
+                        }
+                    }
+                    ConfirmedResponse::Abort(abort_reason) => {
+                        return Err(ClientError::Abort(abort_reason));
+                    }
+                    // UnexpectedPDU_Received.
+                    ConfirmedResponse::Complete(_)
+                    | ConfirmedResponse::SegmentAck(_)
+                    | ConfirmedResponse::Error { .. }
+                    | ConfirmedResponse::Reject(_) => {
+                        return Err(self.abort_transaction(
+                            target,
+                            invoke_id,
+                            AbortReason::InvalidApduInThisState,
+                        ));
+                    }
+                };
+
+                if let Some(ack) = received.ack {
+                    self.send_apdu(target, &ack.to_apdu(invoke_id, false), false)?;
+                }
+                if received.complete {
+                    return Ok(receiver.take().and_then(SegmentReceiver::into_data));
+                }
+                // Every segment, wanted or not, restarts the segment timer.
+                deadline = Instant::now() + 4 * self.segment_timeout;
+                continue;
+            }
+
+            // AWAIT_CONFIRMATION.
+            match response {
+                ConfirmedResponse::Complete(data) => return Ok(Some(data)),
+                ConfirmedResponse::Error { class, code } => {
+                    return Err(ClientError::PropertyError { class, code });
+                }
+                ConfirmedResponse::Reject(reject_reason) => {
+                    return Err(ClientError::Rejected(reject_reason));
+                }
+                ConfirmedResponse::Abort(abort_reason) => {
+                    return Err(ClientError::Abort(abort_reason));
+                }
+                // A repeated acknowledgment of a request segment: discard.
+                ConfirmedResponse::SegmentAck(_) => {}
+                ConfirmedResponse::Segment { header, data } => {
+                    let started = SegmentReceiver::start(
+                        header.segment(&data),
+                        SEGMENT_WINDOW_SIZE,
+                        MAX_RESPONSE_SEGMENTS,
+                    );
+                    let (started, received) = match started {
+                        Ok(started) => started,
+                        // Not the first segment, or an unusable window size.
+                        Err(abort_reason) => {
+                            return Err(self.abort_transaction(target, invoke_id, abort_reason));
+                        }
+                    };
+
+                    if let Some(ack) = received.ack {
+                        self.send_apdu(target, &ack.to_apdu(invoke_id, false), false)?;
+                    }
+                    if received.complete {
+                        return Ok(started.into_data());
+                    }
+                    receiver = Some(started);
+                    deadline = Instant::now() + 4 * self.segment_timeout;
+                }
+            }
+        }
     }
 
     /// Decide whether a request carrying `service_data_len` octets of service
@@ -1135,11 +1239,15 @@ impl BacnetClient {
         Ok(Some(segment_size))
     }
 
-    /// Deliver a request as a series of segments, returning once the device
-    /// has acknowledged the last one. The caller then waits for the response
-    /// exactly as for an unsegmented request.
+    /// Deliver a request as a series of segments: the state SEGMENTED_REQUEST.
     ///
-    /// The device is given the client timeout to acknowledge each window; a
+    /// Returns `Ok(None)` once the device has acknowledged the last segment;
+    /// the caller then waits for the response as for an unsegmented request.
+    /// Returns `Ok(Some(response))` if the device answered after every segment
+    /// had been sent but before that last acknowledgment arrived, which is
+    /// allowed: the caller handles it as the response.
+    ///
+    /// The device is given the segment timeout to acknowledge each window; a
     /// window that goes unacknowledged is retransmitted up to the configured
     /// number of retries before the request fails with
     /// [`ClientError::Timeout`].
@@ -1150,7 +1258,7 @@ impl BacnetClient {
         service_choice: ConfirmedServiceChoice,
         service_data: &[u8],
         segment_size: usize,
-    ) -> Result<(), ClientError> {
+    ) -> Result<Option<ConfirmedResponse>, ClientError> {
         let size = CONFIRMED_REQUEST_HEADER_LEN + service_data.len();
         let mut sender = SegmentSender::new(
             service_data.to_vec(),
@@ -1184,44 +1292,61 @@ impl BacnetClient {
 
         let mut recv_buffer = [0u8; 1500];
         send_window(&sender)?;
-        let mut deadline = Instant::now() + self.timeout;
+        let mut deadline = Instant::now() + self.segment_timeout;
 
         loop {
             if Instant::now() >= deadline {
+                // Timeout, or FinalTimeout once the retries are used up.
                 if !sender.retry(self.retries) {
                     return Err(ClientError::Timeout);
                 }
                 send_window(&sender)?;
-                deadline = Instant::now() + self.timeout;
+                deadline = Instant::now() + self.segment_timeout;
                 continue;
             }
 
             let Some(len) = self.recv_from_target(target, &mut recv_buffer)? else {
                 continue;
             };
-            let ack = match self.interpret_confirmed_response(&recv_buffer[..len], invoke_id)? {
-                Some(ConfirmedResponse::SegmentAck(ack)) => ack,
-                // A response before the request has been fully acknowledged is
-                // out of sequence for this transaction.
-                Some(ConfirmedResponse::Complete(_)) | Some(ConfirmedResponse::Segment { .. }) => {
+            let Some(response) = Self::interpret_confirmed_response(&recv_buffer[..len], invoke_id)
+            else {
+                continue;
+            };
+
+            let ack = match response {
+                ConfirmedResponse::SegmentAck(ack) => ack,
+                ConfirmedResponse::Abort(abort_reason) => {
+                    return Err(ClientError::Abort(abort_reason));
+                }
+                ConfirmedResponse::Reject(reject_reason) => {
+                    return Err(ClientError::Rejected(reject_reason));
+                }
+                // A response is acceptable as soon as every segment has been
+                // sent; before that it is out of sequence.
+                response @ (ConfirmedResponse::Complete(_)
+                | ConfirmedResponse::Segment { .. }
+                | ConfirmedResponse::Error { .. }) => {
+                    if sender.sent_all_segments() {
+                        return Ok(Some(response));
+                    }
                     return Err(self.abort_transaction(
                         target,
                         invoke_id,
                         AbortReason::InvalidApduInThisState,
                     ));
                 }
-                None => continue,
             };
 
             match sender.acknowledge(ack) {
-                Ok(AckOutcome::Complete) => return Ok(()),
+                Ok(AckOutcome::Complete) => return Ok(None),
                 Ok(AckOutcome::Advanced) => send_window(&sender)?,
+                // A duplicate acknowledgment only restarts the timer.
                 Ok(AckOutcome::Ignored) => {}
                 Err(abort_reason) => {
                     return Err(self.abort_transaction(target, invoke_id, abort_reason));
                 }
             }
-            deadline = Instant::now() + self.timeout;
+            deadline = Instant::now() + self.segment_timeout;
         }
     }
 
@@ -1405,20 +1530,13 @@ impl BacnetClient {
         })
     }
 
-    /// Interpret a received datalink frame as a response to `expected_invoke_id`.
+    /// Interpret a received datalink frame as a PDU of the transaction with
+    /// `expected_invoke_id`.
     ///
-    /// Returns:
-    /// - `Ok(Some(ConfirmedResponse::Complete(data)))` for the matching
-    ///   unsegmented ComplexAck (service data) or SimpleAck (empty),
-    /// - `Ok(Some(ConfirmedResponse::Segment { .. }))` for one segment of a
-    ///   matching segmented ComplexAck,
-    /// - `Ok(Some(ConfirmedResponse::SegmentAck(..)))` for the device's
-    ///   acknowledgment of segments of the request,
-    /// - `Err(..)` when the device returned a matching Error / Reject / Abort,
-    /// - `Ok(None)` when the frame is unrelated (wrong invoke ID, not a
-    ///   response, or unparseable) and the caller should keep waiting.
+    /// Returns `None` when the frame is unrelated (wrong invoke ID, not a
+    /// server PDU, or unparseable) and the caller should keep waiting.
     ///
-    /// `Ok(None)` (rather than an error) is deliberate: this is called from a
+    /// `None` rather than an error is deliberate: this is called from a
     /// per-request receive loop with a single transaction in flight, so frames
     /// that don't match are simply other traffic on the socket and must be
     /// skipped, not treated as failures. If this ever moves behind a shared
@@ -1426,18 +1544,11 @@ impl BacnetClient {
     /// to dispatch frames to the waiting transaction by invoke ID instead of
     /// dropping non-matching ones here.
     fn interpret_confirmed_response(
-        &self,
         data: &[u8],
         expected_invoke_id: u8,
-    ) -> Result<Option<ConfirmedResponse>, ClientError> {
-        let frame = match Self::decode_bacnet_ip_frame(data, SocketAddr::from(([0, 0, 0, 0], 0))) {
-            Some(frame) => frame,
-            None => return Ok(None),
-        };
-        let apdu = match Apdu::decode(frame.payload) {
-            Ok(apdu) => apdu,
-            Err(_) => return Ok(None),
-        };
+    ) -> Option<ConfirmedResponse> {
+        let frame = Self::decode_bacnet_ip_frame(data, SocketAddr::from(([0, 0, 0, 0], 0)))?;
+        let apdu = Apdu::decode(frame.payload).ok()?;
 
         match apdu {
             Apdu::ComplexAck {
@@ -1448,24 +1559,22 @@ impl BacnetClient {
                 proposed_window_size: Some(proposed_window_size),
                 service_data,
                 ..
-            } if invoke_id == expected_invoke_id => Ok(Some(ConfirmedResponse::Segment {
+            } if invoke_id == expected_invoke_id => Some(ConfirmedResponse::Segment {
                 header: SegmentHeader {
                     sequence_number,
                     proposed_window_size,
                     more_follows,
                 },
                 data: service_data,
-            })),
+            }),
             Apdu::ComplexAck {
                 segmented: false,
                 invoke_id,
                 service_data,
                 ..
-            } if invoke_id == expected_invoke_id => {
-                Ok(Some(ConfirmedResponse::Complete(service_data)))
-            }
+            } if invoke_id == expected_invoke_id => Some(ConfirmedResponse::Complete(service_data)),
             Apdu::SimpleAck { invoke_id, .. } if invoke_id == expected_invoke_id => {
-                Ok(Some(ConfirmedResponse::Complete(Vec::new())))
+                Some(ConfirmedResponse::Complete(Vec::new()))
             }
             // Only the server of the transaction acknowledges request segments.
             Apdu::SegmentAck {
@@ -1475,31 +1584,33 @@ impl BacnetClient {
                 sequence_number,
                 window_size,
             } if invoke_id == expected_invoke_id => {
-                Ok(Some(ConfirmedResponse::SegmentAck(SegmentAck {
+                Some(ConfirmedResponse::SegmentAck(SegmentAck {
                     negative,
                     sequence_number,
                     window_size,
-                })))
+                }))
             }
             Apdu::Error {
                 invoke_id,
                 error_class,
                 error_code,
                 ..
-            } if invoke_id == expected_invoke_id => Err(ClientError::PropertyError {
+            } if invoke_id == expected_invoke_id => Some(ConfirmedResponse::Error {
                 class: error_class as u32,
                 code: error_code as u32,
             }),
             Apdu::Reject {
                 invoke_id,
                 reject_reason,
-            } if invoke_id == expected_invoke_id => Err(ClientError::Rejected(reject_reason)),
+            } if invoke_id == expected_invoke_id => Some(ConfirmedResponse::Reject(reject_reason)),
+            // An Abort with 'server' = FALSE is one a client sends; it cannot
+            // be addressed to this transaction.
             Apdu::Abort {
+                server: true,
                 invoke_id,
                 abort_reason,
-                ..
-            } if invoke_id == expected_invoke_id => Err(ClientError::Abort(abort_reason)),
-            _ => Ok(None),
+            } if invoke_id == expected_invoke_id => Some(ConfirmedResponse::Abort(abort_reason)),
+            _ => None,
         }
     }
 
@@ -1645,6 +1756,7 @@ mod tests {
         assert_eq!(config.host, DEFAULT_HOST);
         assert_eq!(config.port, 0);
         assert_eq!(config.timeout, DEFAULT_TIMEOUT);
+        assert_eq!(config.segment_timeout, DEFAULT_SEGMENT_TIMEOUT);
         assert_eq!(config.retries, 0);
         assert_eq!(config.bind_addr(), "0.0.0.0:0");
     }
@@ -1656,11 +1768,13 @@ mod tests {
             .local_addr("127.0.0.1")
             .port(0)
             .timeout(Duration::from_millis(250))
+            .segment_timeout(Duration::from_millis(100))
             .retries(3)
             .build()
             .expect("client should bind");
 
         assert_eq!(client.timeout(), Duration::from_millis(250));
+        assert_eq!(client.segment_timeout, Duration::from_millis(100));
         assert_eq!(client.retries, 3);
 
         let local = client.local_addr().expect("local addr");

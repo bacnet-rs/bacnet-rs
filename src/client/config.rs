@@ -2,7 +2,7 @@
 //!
 //! [`ClientConfig`] holds the parameters used to construct a
 //! [`BacnetClient`](super::BacnetClient): the local interface/port to bind, the
-//! per-request timeout, and how many times to retry. Use
+//! request and segment timeouts, and how many times to retry. Use
 //! [`BacnetClient::builder`](super::BacnetClient::builder) to construct a client
 //! fluently:
 //!
@@ -29,6 +29,10 @@ use super::{BacnetClient, ClientError};
 /// Default per-request timeout used when none is configured.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Default time to wait for a SegmentACK: the value the standard suggests for
+/// `APDU_Segment_Timeout` (Clause 12.11).
+pub const DEFAULT_SEGMENT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Default host to bind to (all interfaces, OS-assigned ephemeral port).
 pub const DEFAULT_HOST: &str = "0.0.0.0";
 
@@ -42,13 +46,20 @@ pub struct ClientConfig {
     pub host: String,
     /// Local UDP port to bind. `0` lets the OS assign an ephemeral port.
     pub port: u16,
-    /// How long to wait for a response before giving up.
+    /// How long to wait for the response to a request (`APDU_Timeout`).
     pub timeout: Duration,
-    /// Number of times to retransmit after a timeout.
+    /// How long to wait for the device to acknowledge segments of a segmented
+    /// request (`APDU_Segment_Timeout`). While receiving a segmented response
+    /// the client waits four times as long for each further segment.
+    pub segment_timeout: Duration,
+    /// Number of retransmissions (`Number_Of_APDU_Retries`).
     ///
-    /// Currently applied to segmented requests only: a window of segments the
-    /// device does not acknowledge within the timeout is sent again this many
-    /// times. Unsegmented requests do not yet retry.
+    /// A request that gets no response within [`timeout`](Self::timeout) is
+    /// sent again this many times, and so is a window of request segments
+    /// that is not acknowledged within
+    /// [`segment_timeout`](Self::segment_timeout). The device may then see a
+    /// request more than once, as the standard allows; leave this at `0` if
+    /// that is not acceptable for the requests you send.
     pub retries: u8,
 }
 
@@ -58,6 +69,7 @@ impl Default for ClientConfig {
             host: DEFAULT_HOST.to_string(),
             port: 0,
             timeout: DEFAULT_TIMEOUT,
+            segment_timeout: DEFAULT_SEGMENT_TIMEOUT,
             retries: 0,
         }
     }
@@ -96,14 +108,21 @@ impl ClientBuilder {
         self
     }
 
-    /// Set the per-request timeout (default 5 seconds).
+    /// Set how long to wait for the response to a request (default 5 seconds).
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.config.timeout = timeout;
         self
     }
 
+    /// Set how long to wait for a SegmentACK (default 5 seconds). See
+    /// [`ClientConfig::segment_timeout`].
+    pub fn segment_timeout(mut self, segment_timeout: Duration) -> Self {
+        self.config.segment_timeout = segment_timeout;
+        self
+    }
+
     /// Set the number of retransmissions after a timeout (default `0`). See
-    /// [`ClientConfig::retries`] for where it applies.
+    /// [`ClientConfig::retries`].
     pub fn retries(mut self, retries: u8) -> Self {
         self.config.retries = retries;
         self

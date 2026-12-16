@@ -324,7 +324,9 @@ impl Apdu {
                 if *segmented {
                     pdu_type |= 0x08;
                 }
-                if *more_follows {
+                // Only meaningful for a segment; clear otherwise (Clause
+                // 20.1.2.2 and 20.1.5.2).
+                if *segmented && *more_follows {
                     pdu_type |= 0x04;
                 }
                 if *segmented_response_accepted {
@@ -393,7 +395,9 @@ impl Apdu {
                 if *segmented {
                     pdu_type |= 0x08;
                 }
-                if *more_follows {
+                // Only meaningful for a segment; clear otherwise (Clause
+                // 20.1.2.2 and 20.1.5.2).
+                if *segmented && *more_follows {
                     pdu_type |= 0x04;
                 }
                 buffer.push(pdu_type);
@@ -521,7 +525,8 @@ impl Apdu {
                 }
 
                 let segmented = (pdu_type_byte & 0x08) != 0;
-                let more_follows = (pdu_type_byte & 0x04) != 0;
+                // Ignored unless the PDU is a segment.
+                let more_follows = segmented && (pdu_type_byte & 0x04) != 0;
                 let segmented_response_accepted = (pdu_type_byte & 0x02) != 0;
 
                 let max_info = data[1];
@@ -623,7 +628,8 @@ impl Apdu {
                 }
 
                 let segmented = (pdu_type_byte & 0x08) != 0;
-                let more_follows = (pdu_type_byte & 0x04) != 0;
+                // Ignored unless the PDU is a segment.
+                let more_follows = segmented && (pdu_type_byte & 0x04) != 0;
 
                 let invoke_id = data[1];
                 let mut pos = 2;
@@ -1589,6 +1595,32 @@ mod tests {
             service_data: vec![0x55],
         };
         assert_eq!(apdu.encode(), [0x30, 0x09, 0x0C, 0x55]);
+    }
+
+    #[test]
+    fn test_more_follows_is_only_carried_by_segments() {
+        // Clause 20.1.5.2: set FALSE by the encoder and ignored by the decoder
+        // when 'segmented-message' is FALSE.
+        let apdu = Apdu::ComplexAck {
+            segmented: false,
+            more_follows: true,
+            invoke_id: 9,
+            sequence_number: None,
+            proposed_window_size: None,
+            service_choice: ConfirmedServiceChoice::ReadProperty,
+            service_data: vec![0x55],
+        };
+        assert_eq!(apdu.encode(), [0x30, 0x09, 0x0C, 0x55]);
+
+        // MOR set without SEG, on both PDU types.
+        match Apdu::decode(&[0x34, 0x09, 0x0C, 0x55]).unwrap() {
+            Apdu::ComplexAck { more_follows, .. } => assert!(!more_follows),
+            other => panic!("Expected ComplexAck, got {other:?}"),
+        }
+        match Apdu::decode(&[0x04, 0x05, 0x01, 0x0C]).unwrap() {
+            Apdu::ConfirmedRequest { more_follows, .. } => assert!(!more_follows),
+            other => panic!("Expected ConfirmedRequest, got {other:?}"),
+        }
     }
 
     #[test]

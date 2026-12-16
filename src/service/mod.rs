@@ -369,7 +369,7 @@ generate_custom_enum!(
 generate_custom_enum!(
     /// Abort reason codes (ASHRAE 135 `BACnetAbortReason`).
     ///
-    /// Unrecognized values surface as `Reserved` (codes 12-63, reserved by
+    /// Unrecognized values surface as `Reserved` (codes 13-63, reserved by
     /// ASHRAE) or `Custom` (codes 64-255, vendor-proprietary) so any abort
     /// reason round-trips losslessly.
     AbortReason{
@@ -385,6 +385,7 @@ generate_custom_enum!(
     OutOfResources = 9,
     TsmTimeout = 10,
     ApduTooLong = 11,
+    InconsistentAttributes = 12,
 }, u8, 64..=255);
 
 use crate::encoding::{
