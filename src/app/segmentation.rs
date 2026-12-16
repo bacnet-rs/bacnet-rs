@@ -22,11 +22,15 @@
 //! transmits the segments it is handed, passes in each SegmentACK that
 //! arrives, and calls [`SegmentSender::retry`] when `APDU_Segment_Timeout`
 //! passes without one.
+//!
+//! [`plan_complex_ack`] is the server's decision of how to return a response:
+//! in one ComplexACK, in segments, or not at all because the client cannot
+//! take it.
 
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
-use super::Apdu;
+use super::{Apdu, MaxSegments};
 use crate::service::AbortReason;
 
 /// Largest window size the protocol allows.
@@ -40,6 +44,10 @@ pub const CONFIRMED_REQUEST_SEGMENT_HEADER_LEN: usize = 6;
 /// Octets of header in each segment of a segmented ComplexACK: PDU type and
 /// flags, invoke ID, sequence number, proposed window size and service choice.
 pub const COMPLEX_ACK_SEGMENT_HEADER_LEN: usize = 5;
+
+/// Octets of header in an unsegmented ComplexACK: PDU type and flags, invoke
+/// ID and service choice.
+pub const COMPLEX_ACK_HEADER_LEN: usize = 3;
 
 /// The segmentation fields and payload of one segment, received or to be sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -443,6 +451,89 @@ impl SegmentSender {
             data: &self.data[start..end],
         }
     }
+}
+
+/// What a client will accept as the response to one confirmed request, taken
+/// from the header of that request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResponseLimits {
+    /// Whether the client accepts a segmented response.
+    pub segmented_response_accepted: bool,
+    /// The most segments the client accepts.
+    pub max_segments: MaxSegments,
+    /// The largest APDU that may be sent to the client, in octets.
+    pub max_apdu: usize,
+}
+
+impl ResponseLimits {
+    /// Read the limits from a Confirmed-Request, or `None` for any other PDU.
+    ///
+    /// `local_max_apdu` is the largest APDU this device can transmit; the
+    /// resulting [`max_apdu`](Self::max_apdu) is the smaller of it and the
+    /// client's max-APDU-length-accepted. A device that cannot transmit
+    /// segments should clear
+    /// [`segmented_response_accepted`](Self::segmented_response_accepted) on
+    /// the result.
+    pub fn from_request(request: &Apdu, local_max_apdu: usize) -> Option<Self> {
+        match request {
+            Apdu::ConfirmedRequest {
+                segmented_response_accepted,
+                max_segments,
+                max_response_size,
+                ..
+            } => Some(Self {
+                segmented_response_accepted: *segmented_response_accepted,
+                max_segments: *max_segments,
+                max_apdu: max_response_size.size().min(local_max_apdu),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// How a server delivers the response to a confirmed request.
+#[derive(Debug, Clone)]
+pub enum ComplexAckPlan {
+    /// The response fits in a single ComplexACK carrying this service data.
+    Unsegmented(Vec<u8>),
+    /// The response must be sent as a segmented ComplexACK, driven by this
+    /// sender.
+    Segmented(SegmentSender),
+}
+
+/// Decide how to return `service_data` to a client with the given `limits`.
+///
+/// `window_size` is the window the server proposes if it has to segment.
+///
+/// # Errors
+///
+/// The reason to send in an Abort PDU instead of the response:
+/// - [`AbortReason::SegmentationNotSupported`] if the response needs
+///   segmenting and the client does not accept segmented responses.
+/// - [`AbortReason::BufferOverflow`] if it needs more segments than the client
+///   accepts.
+pub fn plan_complex_ack(
+    service_data: Vec<u8>,
+    limits: ResponseLimits,
+    window_size: u8,
+) -> Result<ComplexAckPlan, AbortReason> {
+    if COMPLEX_ACK_HEADER_LEN + service_data.len() <= limits.max_apdu {
+        return Ok(ComplexAckPlan::Unsegmented(service_data));
+    }
+    if !limits.segmented_response_accepted {
+        return Err(AbortReason::SegmentationNotSupported);
+    }
+
+    let segment_size = limits
+        .max_apdu
+        .saturating_sub(COMPLEX_ACK_SEGMENT_HEADER_LEN);
+    SegmentSender::new(
+        service_data,
+        segment_size,
+        window_size,
+        limits.max_segments.limit(),
+    )
+    .map(ComplexAckPlan::Segmented)
 }
 
 #[cfg(test)]
@@ -935,5 +1026,98 @@ mod tests {
             let (received, _) = transfer(&data, 10, 4, 4, &lost);
             assert_eq!(received, data, "lost transmissions {lost:?}");
         }
+    }
+
+    // --- plan_complex_ack ------------------------------------------------
+
+    use crate::app::MaxApduSize;
+    use crate::service::ConfirmedServiceChoice;
+
+    fn limits(accepted: bool, max_segments: MaxSegments, max_apdu: usize) -> ResponseLimits {
+        ResponseLimits {
+            segmented_response_accepted: accepted,
+            max_segments,
+            max_apdu,
+        }
+    }
+
+    #[test]
+    fn response_that_fits_is_unsegmented() {
+        // 47 octets of service data plus the 3-octet header is exactly 50.
+        let plan = plan_complex_ack(vec![7; 47], limits(false, MaxSegments::Unspecified, 50), 4);
+        match plan {
+            Ok(ComplexAckPlan::Unsegmented(data)) => assert_eq!(data, vec![7; 47]),
+            other => panic!("expected Unsegmented, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn oversized_response_is_segmented_to_fit_the_client() {
+        // One octet too many for a single APDU.
+        let plan = plan_complex_ack(vec![7; 48], limits(true, MaxSegments::Two, 50), 4);
+        let sender = match plan {
+            Ok(ComplexAckPlan::Segmented(sender)) => sender,
+            other => panic!("expected Segmented, got {other:?}"),
+        };
+        // 45 octets of service data fit beside the 5-octet segment header.
+        assert_eq!(sender.segment_count(), 2);
+        let first = sender.window().next().unwrap();
+        assert_eq!(first.data.len(), 45);
+        assert_eq!(first.proposed_window_size, 4);
+    }
+
+    #[test]
+    fn oversized_response_aborts_when_client_refuses_segments() {
+        let plan = plan_complex_ack(vec![7; 48], limits(false, MaxSegments::SixtyFour, 50), 4);
+        assert_eq!(plan.unwrap_err(), AbortReason::SegmentationNotSupported);
+    }
+
+    #[test]
+    fn response_needing_too_many_segments_aborts() {
+        // 45 octets per segment: 180 octets is exactly four segments.
+        let four = limits(true, MaxSegments::Four, 50);
+        assert!(plan_complex_ack(vec![7; 180], four, 4).is_ok());
+        assert_eq!(
+            plan_complex_ack(vec![7; 181], four, 4).unwrap_err(),
+            AbortReason::BufferOverflow
+        );
+
+        // A client that states no bound is not limited.
+        for unbounded in [MaxSegments::Unspecified, MaxSegments::GreaterThan64] {
+            let plan = plan_complex_ack(vec![7; 45 * 500], limits(true, unbounded, 50), 4);
+            assert!(matches!(plan, Ok(ComplexAckPlan::Segmented(_))));
+        }
+    }
+
+    #[test]
+    fn response_limits_are_read_from_the_request_header() {
+        let request = Apdu::ConfirmedRequest {
+            segmented: false,
+            more_follows: false,
+            segmented_response_accepted: true,
+            max_segments: MaxSegments::Sixteen,
+            max_response_size: MaxApduSize::Up480,
+            invoke_id: 1,
+            sequence_number: None,
+            proposed_window_size: None,
+            service_choice: ConfirmedServiceChoice::ReadProperty,
+            service_data: Vec::new(),
+        };
+
+        assert_eq!(
+            ResponseLimits::from_request(&request, 1476),
+            Some(limits(true, MaxSegments::Sixteen, 480))
+        );
+        // The server's own limit applies when it is the smaller one.
+        assert_eq!(
+            ResponseLimits::from_request(&request, 206).map(|l| l.max_apdu),
+            Some(206)
+        );
+
+        let not_a_request = Apdu::SimpleAck {
+            invoke_id: 1,
+            service_choice: 15,
+        };
+        assert_eq!(ResponseLimits::from_request(&not_a_request, 1476), None);
     }
 }
