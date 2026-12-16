@@ -652,6 +652,41 @@ impl BacnetClient {
         Ok(objects_info)
     }
 
+    /// Read any set of properties from any set of objects in one
+    /// ReadPropertyMultiple request.
+    ///
+    /// Each [`ReadAccessSpecification`] names an object and the properties to
+    /// read from it. The results come back in the same order, one
+    /// [`ReadAccessResult`] per object; a property the device could not read
+    /// is reported inside its result as [`PropertyResultValue::Error`] rather
+    /// than failing the whole call.
+    ///
+    /// Nothing is batched: everything is sent as a single request. If that
+    /// exceeds the device's maximum APDU length it is sent segmented, provided
+    /// the target's capabilities are known (see
+    /// [`BacnetTarget::capabilities`]), and a response too large for one APDU
+    /// is reassembled from its segments.
+    pub fn read_property_multiple<T>(
+        &self,
+        target: T,
+        specifications: Vec<ReadAccessSpecification>,
+    ) -> Result<Vec<ReadAccessResult>, ClientError>
+    where
+        T: Into<BacnetTarget>,
+    {
+        let target = target.into();
+        let request = ReadPropertyMultipleRequest::new(specifications);
+
+        let response_data = self.send_confirmed_request(
+            &target,
+            ConfirmedServiceChoice::ReadPropertyMultiple,
+            &self.encode_rpm_request(&request)?,
+        )?;
+
+        let response = ReadPropertyMultipleResponse::decode(&response_data)?;
+        Ok(response.read_access_results)
+    }
+
     /// Read a property of an object and return all decoded values.
     ///
     /// Most properties decode to a single value; arrays and lists (e.g.
