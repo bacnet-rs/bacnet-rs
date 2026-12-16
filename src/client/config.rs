@@ -44,10 +44,11 @@ pub struct ClientConfig {
     pub port: u16,
     /// How long to wait for a response before giving up.
     pub timeout: Duration,
-    /// Number of times to retry a request after the first attempt times out.
+    /// Number of times to retransmit after a timeout.
     ///
-    /// Currently stored for use by later request paths; the existing methods
-    /// do not yet retry.
+    /// Currently applied to segmented requests only: a window of segments the
+    /// device does not acknowledge within the timeout is sent again this many
+    /// times. Unsegmented requests do not yet retry.
     pub retries: u8,
 }
 
@@ -101,7 +102,8 @@ impl ClientBuilder {
         self
     }
 
-    /// Set the number of retries after an initial timeout (default `0`).
+    /// Set the number of retransmissions after a timeout (default `0`). See
+    /// [`ClientConfig::retries`] for where it applies.
     pub fn retries(mut self, retries: u8) -> Self {
         self.config.retries = retries;
         self

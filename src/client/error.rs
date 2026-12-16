@@ -53,6 +53,17 @@ pub enum ClientError {
         code: u32,
     },
 
+    /// The request does not fit in one APDU of the size the device accepts,
+    /// and the device does not support receiving segmented requests.
+    #[error("request of {size} octets exceeds the device's maximum APDU length of {max_apdu} and cannot be segmented"
+    )]
+    RequestTooLarge {
+        /// Size of the request as an unsegmented APDU, in octets.
+        size: usize,
+        /// Largest APDU that can be sent to the device, in octets.
+        max_apdu: usize,
+    },
+
     /// A supplied address could not be parsed or resolved.
     #[error("invalid address: {0}")]
     AddressParse(String),

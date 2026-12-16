@@ -6,7 +6,7 @@
 //! using the crate's own encoders. This exercises the real
 //! `send_confirmed_request` transaction path: invoke-ID allocation, the
 //! BVLC/NPDU/APDU framing, the ComplexAck / SimpleAck / Error handling, and the
-//! reassembly of segmented ComplexAcks.
+//! reassembly of segmented ComplexAcks, and the segmentation of large requests.
 
 #![cfg(feature = "std")]
 
@@ -15,12 +15,17 @@ use std::thread;
 use std::time::Duration;
 
 use bacnet_rs::{
-    app::Apdu,
-    client::{BacnetClient, ClientError, WriteOutcome},
+    app::{
+        segmentation::{Segment, SegmentReceiver},
+        Apdu,
+    },
+    client::{
+        BacnetClient, BacnetTarget, ClientError, DeviceCapabilities, DeviceInfo, WriteOutcome,
+    },
     network::Npdu,
-    object::{ObjectIdentifier, ObjectType, PropertyIdentifier},
-    property::PropertyValue,
-    service::{AbortReason, ConfirmedServiceChoice, ReadPropertyResponse},
+    object::{ObjectIdentifier, ObjectType, PropertyIdentifier, Segmentation},
+    property::{encode_property_value, PropertyValue},
+    service::{AbortReason, ConfirmedServiceChoice, ReadPropertyResponse, WritePropertyRequest},
 };
 
 /// Extract the invoke ID and service choice from a received confirmed-request
@@ -380,7 +385,7 @@ fn ack(negative: bool, invoke_id: u8, sequence_number: u8, window_size: u8) -> V
         sequence_number,
         window_size,
     }
-        .encode()
+    .encode()
 }
 
 #[test]
@@ -534,4 +539,343 @@ fn read_property_aborts_when_response_has_too_many_segments() {
             ..
         })
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Segmented Confirmed-Request
+// ---------------------------------------------------------------------------
+
+/// What a [`spawn_reassembling_device`] thread received.
+struct ReceivedRequest {
+    /// The request's service data, reassembled from its segments.
+    service_data: Vec<u8>,
+    /// Number of request segments that arrived, retransmissions included.
+    segments_seen: usize,
+    /// Size of the largest request APDU, in octets.
+    largest_apdu: usize,
+}
+
+/// Spawn a loopback device that accepts one segmented confirmed request,
+/// acknowledging it with windows of `window_size`, and answers the completed
+/// request with a SimpleAck. The first `ignore` datagrams are dropped
+/// unanswered, simulating lost packets.
+fn spawn_reassembling_device(
+    window_size: u8,
+    mut ignore: usize,
+) -> (SocketAddr, thread::JoinHandle<ReceivedRequest>) {
+    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind device");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let addr = socket.local_addr().unwrap();
+
+    let handle = thread::spawn(move || {
+        let mut buf = [0u8; 1500];
+        let mut receiver: Option<SegmentReceiver> = None;
+        let mut segments_seen = 0;
+        let mut largest_apdu = 0;
+
+        loop {
+            let (len, client) = socket.recv_from(&mut buf).expect("receive segment");
+            if ignore > 0 {
+                ignore -= 1;
+                continue;
+            }
+
+            let (_npdu, npdu_len) = Npdu::decode(&buf[4..len]).expect("decode NPDU");
+            largest_apdu = largest_apdu.max(len - 4 - npdu_len);
+            let (invoke_id, service_choice, segment_fields, data) = match decode_apdu(&buf[..len]) {
+                Apdu::ConfirmedRequest {
+                    segmented: true,
+                    more_follows,
+                    invoke_id,
+                    sequence_number: Some(sequence_number),
+                    proposed_window_size: Some(proposed_window_size),
+                    service_choice,
+                    service_data,
+                    ..
+                } => (
+                    invoke_id,
+                    service_choice,
+                    (sequence_number, proposed_window_size, more_follows),
+                    service_data,
+                ),
+                other => panic!("expected a segmented ConfirmedRequest, got {other:?}"),
+            };
+            segments_seen += 1;
+
+            let segment = Segment {
+                sequence_number: segment_fields.0,
+                proposed_window_size: segment_fields.1,
+                more_follows: segment_fields.2,
+                data: &data,
+            };
+            let received = match receiver.as_mut() {
+                Some(active) => active.receive(segment).expect("receive segment"),
+                None => {
+                    let (started, received) = SegmentReceiver::start(segment, window_size, 1000)
+                        .expect("start reassembly");
+                    receiver = Some(started);
+                    received
+                }
+            };
+
+            if let Some(ack) = received.ack {
+                socket
+                    .send_to(&wrap_response(ack.to_apdu(invoke_id, true)), client)
+                    .expect("send SegmentACK");
+            }
+            if received.complete {
+                let simple_ack = Apdu::SimpleAck {
+                    invoke_id,
+                    service_choice: service_choice as u8,
+                };
+                socket
+                    .send_to(&wrap_response(simple_ack), client)
+                    .expect("send SimpleAck");
+                break;
+            }
+        }
+
+        ReceivedRequest {
+            service_data: receiver.and_then(SegmentReceiver::into_data).unwrap(),
+            segments_seen,
+            largest_apdu,
+        }
+    });
+
+    (addr, handle)
+}
+
+/// A value whose WriteProperty request is far larger than a 50-octet APDU.
+fn large_value() -> PropertyValue {
+    PropertyValue::OctetString((0..300u32).map(|i| (i % 256) as u8).collect())
+}
+
+/// A target that accepts only 50-octet APDUs.
+fn small_apdu_target(addr: SocketAddr, segmentation: Segmentation) -> BacnetTarget {
+    BacnetTarget::new(addr).with_capabilities(50, segmentation)
+}
+
+/// A bound socket that never answers, standing in for an unresponsive device.
+fn silent_device() -> (UdpSocket, SocketAddr) {
+    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind device");
+    let addr = socket.local_addr().unwrap();
+    (socket, addr)
+}
+
+#[test]
+fn write_property_segments_request_larger_than_device_max_apdu() {
+    let object = ObjectIdentifier::new(ObjectType::AnalogValue, 1);
+    let value = large_value();
+    let (addr, device) = spawn_reassembling_device(4, 0);
+
+    test_client()
+        .write_property(
+            small_apdu_target(addr, Segmentation::Both),
+            object,
+            PropertyIdentifier::PresentValue,
+            &value,
+            None,
+        )
+        .expect("segmented write should be acknowledged");
+
+    let received = device.join().expect("device thread");
+    // 44 octets of service data per segment for a ~300 octet request.
+    assert!(
+        received.segments_seen >= 7,
+        "{} segments",
+        received.segments_seen
+    );
+    assert!(
+        received.largest_apdu <= 50,
+        "{} octets",
+        received.largest_apdu
+    );
+
+    let request = WritePropertyRequest::decode(&received.service_data).expect("decode request");
+    let mut expected_value = Vec::new();
+    encode_property_value(&value, &mut expected_value).unwrap();
+    assert_eq!(request.object_identifier, object);
+    assert_eq!(request.property_value, expected_value);
+}
+
+#[test]
+fn segmented_request_is_retransmitted_when_unacknowledged() {
+    let object = ObjectIdentifier::new(ObjectType::AnalogValue, 2);
+    // The device misses the first transmission of the first segment.
+    let (addr, device) = spawn_reassembling_device(4, 1);
+
+    let client = BacnetClient::builder()
+        .local_addr("127.0.0.1")
+        .timeout(Duration::from_millis(300))
+        .retries(1)
+        .build()
+        .expect("build client");
+
+    client
+        .write_property(
+            small_apdu_target(addr, Segmentation::Receive),
+            object,
+            PropertyIdentifier::PresentValue,
+            &large_value(),
+            None,
+        )
+        .expect("write should succeed after one retransmission");
+
+    device.join().expect("device thread");
+}
+
+#[test]
+fn segmented_request_times_out_after_retries() {
+    let object = ObjectIdentifier::new(ObjectType::AnalogValue, 3);
+    let (socket, addr) = silent_device();
+
+    let client = BacnetClient::builder()
+        .local_addr("127.0.0.1")
+        .timeout(Duration::from_millis(150))
+        .retries(2)
+        .build()
+        .expect("build client");
+
+    let err = client
+        .write_property(
+            small_apdu_target(addr, Segmentation::Both),
+            object,
+            PropertyIdentifier::PresentValue,
+            &large_value(),
+            None,
+        )
+        .expect_err("an unresponsive device must time out");
+    assert!(matches!(err, ClientError::Timeout), "got {err:?}");
+
+    // The first segment went out three times: once, then two retries.
+    socket.set_nonblocking(true).unwrap();
+    let mut buf = [0u8; 1500];
+    let mut transmissions = 0;
+    while socket.recv_from(&mut buf).is_ok() {
+        transmissions += 1;
+    }
+    assert_eq!(transmissions, 3);
+}
+
+#[test]
+fn oversized_request_fails_when_device_cannot_receive_segments() {
+    let object = ObjectIdentifier::new(ObjectType::AnalogValue, 4);
+    let (socket, addr) = silent_device();
+
+    for segmentation in [Segmentation::NoSegmentation, Segmentation::Transmit] {
+        let err = test_client()
+            .write_property(
+                small_apdu_target(addr, segmentation),
+                object,
+                PropertyIdentifier::PresentValue,
+                &large_value(),
+                None,
+            )
+            .expect_err("request cannot be delivered");
+        assert!(
+            matches!(err, ClientError::RequestTooLarge { max_apdu: 50, size } if size > 300),
+            "got {err:?}"
+        );
+    }
+
+    // Nothing was put on the wire.
+    socket.set_nonblocking(true).unwrap();
+    assert!(socket.recv_from(&mut [0u8; 1500]).is_err());
+}
+
+#[test]
+fn request_that_fits_is_sent_unsegmented_despite_known_capabilities() {
+    let object = ObjectIdentifier::new(ObjectType::AnalogValue, 5);
+    let addr = spawn_device(move |invoke_id, _service_choice| {
+        read_property_ack(invoke_id, object, PropertyValue::Real(1.5))
+    });
+
+    // spawn_device panics on anything but a plain confirmed request it can
+    // answer in one go, so success here means the request was not segmented.
+    let values = test_client()
+        .read_property(
+            small_apdu_target(addr, Segmentation::NoSegmentation),
+            object,
+            PropertyIdentifier::PresentValue,
+        )
+        .expect("small request should succeed");
+    assert_eq!(values, vec![PropertyValue::Real(1.5)]);
+}
+
+#[test]
+fn response_before_request_is_acknowledged_aborts_transaction() {
+    let object = ObjectIdentifier::new(ObjectType::AnalogValue, 6);
+    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind device");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let addr = socket.local_addr().unwrap();
+
+    // The device answers the first segment with a SimpleAck instead of a
+    // SegmentACK, then reports what the client sent next.
+    let device = thread::spawn(move || {
+        let mut buf = [0u8; 1500];
+        let (len, client) = socket.recv_from(&mut buf).expect("receive segment");
+        let invoke_id = match decode_apdu(&buf[..len]) {
+            Apdu::ConfirmedRequest { invoke_id, .. } => invoke_id,
+            other => panic!("expected ConfirmedRequest, got {other:?}"),
+        };
+        let simple_ack = Apdu::SimpleAck {
+            invoke_id,
+            service_choice: ConfirmedServiceChoice::WriteProperty as u8,
+        };
+        socket.send_to(&wrap_response(simple_ack), client).unwrap();
+
+        let (len, _) = socket.recv_from(&mut buf).expect("receive Abort");
+        decode_apdu(&buf[..len])
+    });
+
+    let err = test_client()
+        .write_property(
+            small_apdu_target(addr, Segmentation::Both),
+            object,
+            PropertyIdentifier::PresentValue,
+            &large_value(),
+            None,
+        )
+        .expect_err("an out-of-sequence response must abort");
+    assert!(
+        matches!(err, ClientError::Abort(AbortReason::InvalidApduInThisState)),
+        "got {err:?}"
+    );
+
+    match device.join().expect("device thread") {
+        Apdu::Abort {
+            server,
+            abort_reason,
+            ..
+        } => {
+            assert!(!server);
+            assert_eq!(abort_reason, AbortReason::InvalidApduInThisState);
+        }
+        other => panic!("expected Abort, got {other:?}"),
+    }
+}
+
+#[test]
+fn target_from_device_info_carries_capabilities() {
+    let info = DeviceInfo {
+        device_id: 1,
+        address: "192.0.2.1:47808".parse().unwrap(),
+        route: None,
+        vendor_id: 0,
+        vendor_name: String::new(),
+        max_apdu: 480,
+        segmentation: Segmentation::Both,
+    };
+    assert_eq!(
+        info.target().capabilities,
+        Some(DeviceCapabilities {
+            max_apdu: 480,
+            segmentation: Segmentation::Both,
+        })
+    );
+    assert_eq!(BacnetTarget::new(info.address).capabilities, None);
 }
