@@ -20,7 +20,7 @@ use bacnet_rs::{
             plan_complex_ack, AckOutcome, ComplexAckPlan, ResponseLimits, Segment, SegmentAck,
             SegmentReceiver,
         },
-        Apdu,
+        Apdu, MaxSegments,
     },
     client::{
         BacnetClient, BacnetTarget, ClientError, DeviceCapabilities, DeviceInfo, WriteOutcome,
@@ -483,6 +483,75 @@ fn read_property_limits_window_to_its_own_maximum() {
     match exchange.replies.first() {
         Some(Apdu::SegmentAck { window_size, .. }) => assert_eq!(*window_size, 16),
         other => panic!("expected SegmentAck, got {other:?}"),
+    }
+}
+
+#[test]
+fn configured_window_size_is_granted_to_the_device() {
+    let object = ObjectIdentifier::new(ObjectType::AnalogValue, 3);
+    let (service_data, values) = large_read_property_response(object, 100);
+
+    let (addr, device) = spawn_segmenting_device(service_data, 20, 127, Vec::new());
+
+    let client = BacnetClient::builder()
+        .local_addr("127.0.0.1")
+        .timeout(Duration::from_secs(3))
+        .window_size(4)
+        .build()
+        .expect("build client");
+    let read = client
+        .read_property(addr, object, PropertyIdentifier::PresentValue)
+        .expect("segmented read should succeed");
+    assert_eq!(read, values);
+
+    let exchange = device.join().expect("device thread");
+    assert!(!exchange.replies.is_empty());
+    for reply in &exchange.replies {
+        match reply {
+            Apdu::SegmentAck { window_size, .. } => assert_eq!(*window_size, 4),
+            other => panic!("expected SegmentAck, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn configured_segment_limit_is_advertised_and_enforced() {
+    let object = ObjectIdentifier::new(ObjectType::AnalogValue, 5);
+    let (service_data, values) = large_read_property_response(object, 100);
+    // More than 16 segments, fewer than the default limit of 64.
+    let segment_count = service_data.len().div_ceil(20);
+    assert!(segment_count > 16 && segment_count < 64);
+
+    // The default client takes the response...
+    let (addr, device) = spawn_segmenting_device(service_data.clone(), 20, 16, Vec::new());
+    let read = test_client()
+        .read_property(addr, object, PropertyIdentifier::PresentValue)
+        .expect("segmented read should succeed");
+    assert_eq!(read, values);
+    device.join().expect("device thread");
+
+    // ...and one configured for 16 segments aborts it.
+    let (addr, device) = spawn_segmenting_device(service_data, 20, 16, Vec::new());
+    let client = BacnetClient::builder()
+        .local_addr("127.0.0.1")
+        .timeout(Duration::from_secs(3))
+        .max_segments_accepted(MaxSegments::Sixteen)
+        .build()
+        .expect("build client");
+    let err = client
+        .read_property(addr, object, PropertyIdentifier::PresentValue)
+        .expect_err("a response over the configured limit must abort");
+    assert!(
+        matches!(err, ClientError::Abort(AbortReason::BufferOverflow)),
+        "expected Abort(BufferOverflow), got {err:?}"
+    );
+
+    let exchange = device.join().expect("device thread");
+    match exchange.request {
+        Apdu::ConfirmedRequest { max_segments, .. } => {
+            assert_eq!(max_segments, MaxSegments::Sixteen)
+        }
+        other => panic!("expected ConfirmedRequest, got {other:?}"),
     }
 }
 
