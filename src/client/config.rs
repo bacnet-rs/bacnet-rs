@@ -25,6 +25,7 @@
 use std::time::Duration;
 
 use super::{BacnetClient, ClientError};
+use crate::app::MaxSegments;
 
 /// Default per-request timeout used when none is configured.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -32,6 +33,10 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default time to wait for a SegmentACK: the value the standard suggests for
 /// `APDU_Segment_Timeout` (Clause 12.11).
 pub const DEFAULT_SEGMENT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default segmentation window size: how many segments travel between two
+/// SegmentACKs.
+pub const DEFAULT_WINDOW_SIZE: u8 = 16;
 
 /// Default host to bind to (all interfaces, OS-assigned ephemeral port).
 pub const DEFAULT_HOST: &str = "0.0.0.0";
@@ -52,6 +57,22 @@ pub struct ClientConfig {
     /// request (`APDU_Segment_Timeout`). While receiving a segmented response
     /// the client waits four times as long for each further segment.
     pub segment_timeout: Duration,
+    /// Segmentation window size, 1 to 127 (values outside that range are
+    /// clamped).
+    ///
+    /// The client proposes this window for its segmented requests, and grants
+    /// a device sending a segmented response its proposed window or this one,
+    /// whichever is smaller. A larger window means fewer SegmentACKs but more
+    /// to retransmit when a datagram is lost.
+    pub window_size: u8,
+    /// Most segments the client accepts in one response, advertised in every
+    /// confirmed request (`Max_Segments_Accepted`).
+    ///
+    /// A device that needs more aborts instead of answering, and a response
+    /// that exceeds the limit anyway is aborted by the client. With
+    /// `Unspecified` or `GreaterThan64` the client still stops at 1024
+    /// segments.
+    pub max_segments_accepted: MaxSegments,
     /// Number of retransmissions (`Number_Of_APDU_Retries`).
     ///
     /// A request that gets no response within [`timeout`](Self::timeout) is
@@ -70,6 +91,8 @@ impl Default for ClientConfig {
             port: 0,
             timeout: DEFAULT_TIMEOUT,
             segment_timeout: DEFAULT_SEGMENT_TIMEOUT,
+            window_size: DEFAULT_WINDOW_SIZE,
+            max_segments_accepted: MaxSegments::SixtyFour,
             retries: 0,
         }
     }
@@ -118,6 +141,20 @@ impl ClientBuilder {
     /// [`ClientConfig::segment_timeout`].
     pub fn segment_timeout(mut self, segment_timeout: Duration) -> Self {
         self.config.segment_timeout = segment_timeout;
+        self
+    }
+
+    /// Set the segmentation window size, 1 to 127 (default 16). See
+    /// [`ClientConfig::window_size`].
+    pub fn window_size(mut self, window_size: u8) -> Self {
+        self.config.window_size = window_size;
+        self
+    }
+
+    /// Set the most segments accepted in one response (default 64). See
+    /// [`ClientConfig::max_segments_accepted`].
+    pub fn max_segments_accepted(mut self, max_segments: MaxSegments) -> Self {
+        self.config.max_segments_accepted = max_segments;
         self
     }
 

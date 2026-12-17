@@ -14,6 +14,7 @@ mod transaction;
 
 pub use config::{
     ClientBuilder, ClientConfig, DEFAULT_HOST, DEFAULT_SEGMENT_TIMEOUT, DEFAULT_TIMEOUT,
+    DEFAULT_WINDOW_SIZE,
 };
 pub use error::ClientError;
 
@@ -31,7 +32,7 @@ use crate::{
     app::{
         segmentation::{
             AckOutcome, Segment, SegmentAck, SegmentReceiver, SegmentSender,
-            CONFIRMED_REQUEST_SEGMENT_HEADER_LEN,
+            CONFIRMED_REQUEST_SEGMENT_HEADER_LEN, MAX_WINDOW_SIZE,
         },
         Apdu, MaxApduSize, MaxSegments,
     },
@@ -56,14 +57,11 @@ const BVLC_ORIGINAL_UNICAST: u8 = 0x0A;
 /// BVLC function code: Original-Broadcast-NPDU (local subnet broadcast).
 const BVLC_ORIGINAL_BROADCAST: u8 = 0x0B;
 
-/// Most segments the client accepts in one response, as advertised in the
-/// header of every confirmed request.
-const MAX_SEGMENTS_ACCEPTED: MaxSegments = MaxSegments::SixtyFour;
-/// The same limit as a count, enforced while reassembling a response.
-const MAX_RESPONSE_SEGMENTS: usize = 64;
-/// Largest number of segments the client lets a device send between two
-/// SegmentACKs. A device proposing a smaller window gets the smaller one.
-const SEGMENT_WINDOW_SIZE: u8 = 16;
+/// Segments accepted in one response when the configured
+/// `max_segments_accepted` states no bound (`Unspecified` or
+/// `GreaterThan64`), so that a device cannot make the client buffer without
+/// limit.
+const UNBOUNDED_RESPONSE_SEGMENTS: usize = 1024;
 
 /// Largest APDU the client itself sends or accepts (BACnet/IP).
 const LOCAL_MAX_APDU: usize = 1476;
@@ -117,6 +115,12 @@ pub struct BacnetClient {
     timeout: Duration,
     /// How long to wait for a SegmentACK (`APDU_Segment_Timeout`).
     segment_timeout: Duration,
+    /// Window size proposed for segmented requests and the largest granted
+    /// for segmented responses (1 to 127).
+    window_size: u8,
+    /// Most segments accepted in one response, as advertised in the header of
+    /// every confirmed request and enforced while reassembling.
+    max_segments_accepted: MaxSegments,
     /// `Number_Of_APDU_Retries`: retransmissions of an unanswered request,
     /// and of an unacknowledged window of segments.
     retries: u8,
@@ -286,16 +290,7 @@ impl BacnetClient {
     /// Create a new BACnet client with a specific local socket address (any
     /// type implementing [`ToSocketAddrs`]).
     pub fn new_with_local_addr<A: ToSocketAddrs>(addr: A) -> Result<Self, ClientError> {
-        let socket = UdpSocket::bind(addr)?;
-        socket.set_read_timeout(Some(DEFAULT_TIMEOUT.min(DEFAULT_SEGMENT_TIMEOUT)))?;
-
-        Ok(Self {
-            socket,
-            timeout: DEFAULT_TIMEOUT,
-            segment_timeout: DEFAULT_SEGMENT_TIMEOUT,
-            retries: 0,
-            invoke_ids: InvokeIdAllocator::new(),
-        })
+        Self::from_socket(UdpSocket::bind(addr)?, &ClientConfig::default())
     }
 
     /// Begin building a client with custom configuration.
@@ -316,7 +311,11 @@ impl BacnetClient {
     /// Construct a client from a fully-specified [`ClientConfig`], binding the
     /// UDP socket.
     pub(crate) fn from_config(config: ClientConfig) -> Result<Self, ClientError> {
-        let socket = UdpSocket::bind(config.bind_addr())?;
+        Self::from_socket(UdpSocket::bind(config.bind_addr())?, &config)
+    }
+
+    /// Wrap a bound socket in a client configured by `config`.
+    fn from_socket(socket: UdpSocket, config: &ClientConfig) -> Result<Self, ClientError> {
         // A blocked receive must wake in time for whichever timer is shorter.
         socket.set_read_timeout(Some(config.timeout.min(config.segment_timeout)))?;
 
@@ -324,6 +323,8 @@ impl BacnetClient {
             socket,
             timeout: config.timeout,
             segment_timeout: config.segment_timeout,
+            window_size: config.window_size.clamp(1, MAX_WINDOW_SIZE),
+            max_segments_accepted: config.max_segments_accepted,
             retries: config.retries,
             invoke_ids: InvokeIdAllocator::new(),
         })
@@ -1063,7 +1064,7 @@ impl BacnetClient {
                         segmented: false,
                         more_follows: false,
                         segmented_response_accepted: true,
-                        max_segments: MAX_SEGMENTS_ACCEPTED,
+                        max_segments: self.max_segments_accepted,
                         max_response_size: MaxApduSize::Up1476,
                         invoke_id,
                         sequence_number: None,
@@ -1186,8 +1187,10 @@ impl BacnetClient {
                 ConfirmedResponse::Segment { header, data } => {
                     let started = SegmentReceiver::start(
                         header.segment(&data),
-                        SEGMENT_WINDOW_SIZE,
-                        MAX_RESPONSE_SEGMENTS,
+                        self.window_size,
+                        self.max_segments_accepted
+                            .limit()
+                            .unwrap_or(UNBOUNDED_RESPONSE_SEGMENTS),
                     );
                     let (started, received) = match started {
                         Ok(started) => started,
@@ -1260,16 +1263,12 @@ impl BacnetClient {
         segment_size: usize,
     ) -> Result<Option<ConfirmedResponse>, ClientError> {
         let size = CONFIRMED_REQUEST_HEADER_LEN + service_data.len();
-        let mut sender = SegmentSender::new(
-            service_data.to_vec(),
-            segment_size,
-            SEGMENT_WINDOW_SIZE,
-            None,
-        )
-        .map_err(|_| ClientError::RequestTooLarge {
-            size,
-            max_apdu: segment_size + CONFIRMED_REQUEST_SEGMENT_HEADER_LEN,
-        })?;
+        let mut sender =
+            SegmentSender::new(service_data.to_vec(), segment_size, self.window_size, None)
+                .map_err(|_| ClientError::RequestTooLarge {
+                    size,
+                    max_apdu: segment_size + CONFIRMED_REQUEST_SEGMENT_HEADER_LEN,
+                })?;
 
         let send_window = |sender: &SegmentSender| -> Result<(), ClientError> {
             for segment in sender.window() {
@@ -1277,7 +1276,7 @@ impl BacnetClient {
                     segmented: true,
                     more_follows: segment.more_follows,
                     segmented_response_accepted: true,
-                    max_segments: MAX_SEGMENTS_ACCEPTED,
+                    max_segments: self.max_segments_accepted,
                     max_response_size: MaxApduSize::Up1476,
                     invoke_id,
                     sequence_number: Some(segment.sequence_number),
@@ -1757,6 +1756,8 @@ mod tests {
         assert_eq!(config.port, 0);
         assert_eq!(config.timeout, DEFAULT_TIMEOUT);
         assert_eq!(config.segment_timeout, DEFAULT_SEGMENT_TIMEOUT);
+        assert_eq!(config.window_size, DEFAULT_WINDOW_SIZE);
+        assert_eq!(config.max_segments_accepted, MaxSegments::SixtyFour);
         assert_eq!(config.retries, 0);
         assert_eq!(config.bind_addr(), "0.0.0.0:0");
     }
@@ -1769,12 +1770,16 @@ mod tests {
             .port(0)
             .timeout(Duration::from_millis(250))
             .segment_timeout(Duration::from_millis(100))
+            .window_size(4)
+            .max_segments_accepted(MaxSegments::Sixteen)
             .retries(3)
             .build()
             .expect("client should bind");
 
         assert_eq!(client.timeout(), Duration::from_millis(250));
         assert_eq!(client.segment_timeout, Duration::from_millis(100));
+        assert_eq!(client.window_size, 4);
+        assert_eq!(client.max_segments_accepted, MaxSegments::Sixteen);
         assert_eq!(client.retries, 3);
 
         let local = client.local_addr().expect("local addr");
