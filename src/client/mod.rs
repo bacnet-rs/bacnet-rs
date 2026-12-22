@@ -161,13 +161,19 @@ pub struct DiscoveredRouter {
     pub networks: Vec<u16>,
 }
 
-/// What a device can receive, as it announces in its I-Am.
+/// What a device can receive: the limits it announces in its I-Am and,
+/// optionally, the one it publishes only as a property of its Device object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceCapabilities {
     /// The device's `Max_APDU_Length_Accepted`, in octets.
     pub max_apdu: u32,
     /// The device's `Segmentation_Supported`.
     pub segmentation: Segmentation,
+    /// The device's `Max_Segments_Accepted`: the most segments it takes in
+    /// one request. `None` when unknown, in which case the client does not
+    /// limit the number of segments it sends. An I-Am does not carry this;
+    /// see [`BacnetClient::resolve_target`].
+    pub max_segments_accepted: Option<u32>,
 }
 
 /// Physical next hop plus an optional BACnet network-layer destination.
@@ -179,11 +185,14 @@ pub struct BacnetTarget {
     ///
     /// With these the client sends a request that exceeds the device's maximum
     /// APDU length as a segmented request, or fails with
-    /// [`ClientError::RequestTooLarge`] if the device cannot receive segments.
+    /// [`ClientError::RequestTooLarge`] if the device cannot receive segments,
+    /// or with [`ClientError::TooManySegments`] if it would need more
+    /// segments than the device accepts.
     /// Without them (`None`) every request is sent unsegmented.
     ///
     /// A target converted from a [`DeviceInfo`] carries the values from the
-    /// device's I-Am.
+    /// device's I-Am, which leaves `Max_Segments_Accepted` unknown;
+    /// [`BacnetClient::resolve_target`] fills that in too.
     pub capabilities: Option<DeviceCapabilities>,
 }
 
@@ -211,7 +220,20 @@ impl BacnetTarget {
         self.capabilities = Some(DeviceCapabilities {
             max_apdu,
             segmentation,
+            max_segments_accepted: None,
         });
+        self
+    }
+
+    /// Record the device's `Max_Segments_Accepted`, so that a request needing
+    /// more segments fails with [`ClientError::TooManySegments`] before
+    /// anything is sent. Call it after
+    /// [`with_capabilities`](Self::with_capabilities): it has no effect on a
+    /// target whose capabilities are unknown.
+    pub fn with_max_segments_accepted(mut self, max_segments_accepted: u32) -> Self {
+        if let Some(capabilities) = self.capabilities.as_mut() {
+            capabilities.max_segments_accepted = Some(max_segments_accepted);
+        }
         self
     }
 }
@@ -230,6 +252,7 @@ impl From<&DeviceInfo> for BacnetTarget {
             capabilities: Some(DeviceCapabilities {
                 max_apdu: device.max_apdu,
                 segmentation: device.segmentation,
+                max_segments_accepted: None,
             }),
         }
     }
@@ -711,6 +734,60 @@ impl BacnetClient {
 
         let response = ReadPropertyMultipleResponse::decode(&response_data)?;
         Ok(response.read_access_results)
+    }
+
+    /// Read a device's `Max_Segments_Accepted` from its Device object.
+    ///
+    /// Returns `None` if the device does not have the property, which is
+    /// usual for one that does not support segmentation.
+    pub fn read_max_segments_accepted<T>(
+        &self,
+        target: T,
+        device_id: u32,
+    ) -> Result<Option<u32>, ClientError>
+    where
+        T: Into<BacnetTarget>,
+    {
+        let read = self.read_property(
+            target,
+            ObjectIdentifier::new(ObjectType::Device, device_id),
+            PropertyIdentifier::MaxSegmentsAccepted,
+        );
+        match read {
+            Ok(values) => match values.first() {
+                Some(PropertyValue::Unsigned(value)) => {
+                    Ok(Some(u32::try_from(*value).unwrap_or(u32::MAX)))
+                }
+                other => Err(ClientError::Decode(format!(
+                    "Max_Segments_Accepted is not an unsigned integer: {other:?}"
+                ))),
+            },
+            // The device answered, but has no such property.
+            Err(ClientError::PropertyError { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The target for a discovered device, with every receive limit the
+    /// client makes use of.
+    ///
+    /// `device.target()` carries what the I-Am announced. This additionally
+    /// reads `Max_Segments_Accepted` from a device that can receive segments,
+    /// so that a request needing more segments than the device takes fails
+    /// with [`ClientError::TooManySegments`] instead of being aborted by the
+    /// device part-way through.
+    pub fn resolve_target(&self, device: &DeviceInfo) -> Result<BacnetTarget, ClientError> {
+        let target = device.target();
+        if !matches!(
+            device.segmentation,
+            Segmentation::Both | Segmentation::Receive
+        ) {
+            return Ok(target);
+        }
+        match self.read_max_segments_accepted(&target, device.device_id)? {
+            Some(max_segments) => Ok(target.with_max_segments_accepted(max_segments)),
+            None => Ok(target),
+        }
     }
 
     /// Read a property of an object and return all decoded values.
@@ -1239,6 +1316,17 @@ impl BacnetClient {
         if !can_receive_segments || segment_size == 0 {
             return Err(ClientError::RequestTooLarge { size, max_apdu });
         }
+
+        // CannotSend (Clause 5.4.4.1): more segments than the device accepts.
+        if let Some(max_segments) = capabilities.max_segments_accepted {
+            let segments = service_data_len.div_ceil(segment_size);
+            if segments > max_segments as usize {
+                return Err(ClientError::TooManySegments {
+                    segments,
+                    max_segments,
+                });
+            }
+        }
         Ok(Some(segment_size))
     }
 
@@ -1747,6 +1835,38 @@ mod tests {
         let decoded = ObjectIdentifier::from(encoded);
         assert_eq!(decoded.object_type, ObjectType::Device);
         assert_eq!(decoded.instance, 5047);
+    }
+
+    #[test]
+    fn test_request_segment_size_honours_max_segments_accepted() {
+        let addr: SocketAddr = "192.0.2.1:47808".parse().unwrap();
+        let target = BacnetTarget::new(addr).with_capabilities(50, Segmentation::Both);
+        // 44 octets of service data fit in each segment of a 50-octet APDU.
+        assert_eq!(
+            BacnetClient::request_segment_size(&target, 88).unwrap(),
+            Some(44)
+        );
+
+        let exact = target.clone().with_max_segments_accepted(2);
+        assert_eq!(
+            BacnetClient::request_segment_size(&exact, 88).unwrap(),
+            Some(44)
+        );
+        assert!(matches!(
+            BacnetClient::request_segment_size(&exact, 89),
+            Err(ClientError::TooManySegments {
+                segments: 3,
+                max_segments: 2
+            })
+        ));
+
+        // A request that fits in one APDU is not subject to the limit.
+        let none = target.with_max_segments_accepted(0);
+        assert_eq!(BacnetClient::request_segment_size(&none, 46).unwrap(), None);
+
+        // Without capabilities there is nothing to record the limit against.
+        let unknown = BacnetTarget::new(addr).with_max_segments_accepted(2);
+        assert_eq!(unknown.capabilities, None);
     }
 
     #[test]
