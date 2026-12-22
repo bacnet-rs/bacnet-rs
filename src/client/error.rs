@@ -64,6 +64,16 @@ pub enum ClientError {
         max_apdu: usize,
     },
 
+    /// The request would have to be split into more segments than the device
+    /// accepts (its `Max_Segments_Accepted`). Nothing was sent.
+    #[error("request needs {segments} segments but the device accepts at most {max_segments}")]
+    TooManySegments {
+        /// Segments the request needs at the device's maximum APDU length.
+        segments: usize,
+        /// The device's `Max_Segments_Accepted`.
+        max_segments: u32,
+    },
+
     /// A supplied address could not be parsed or resolved.
     #[error("invalid address: {0}")]
     AddressParse(String),

@@ -947,9 +947,137 @@ fn target_from_device_info_carries_capabilities() {
         Some(DeviceCapabilities {
             max_apdu: 480,
             segmentation: Segmentation::Both,
+            max_segments_accepted: None,
         })
     );
     assert_eq!(BacnetTarget::new(info.address).capabilities, None);
+}
+
+fn device_info(address: SocketAddr, segmentation: Segmentation) -> DeviceInfo {
+    DeviceInfo {
+        device_id: 1234,
+        address,
+        route: None,
+        vendor_id: 0,
+        vendor_name: String::new(),
+        max_apdu: 50,
+        segmentation,
+    }
+}
+
+#[test]
+fn request_needing_more_segments_than_device_accepts_is_not_sent() {
+    let object = ObjectIdentifier::new(ObjectType::AnalogValue, 6);
+    let (socket, addr) = silent_device();
+
+    // The ~300 octet request needs 7 segments of 44 octets.
+    let err = test_client()
+        .write_property(
+            small_apdu_target(addr, Segmentation::Both).with_max_segments_accepted(4),
+            object,
+            PropertyIdentifier::PresentValue,
+            &large_value(),
+            None,
+        )
+        .expect_err("request cannot be delivered");
+    assert!(
+        matches!(
+            err,
+            ClientError::TooManySegments {
+                segments: 7..,
+                max_segments: 4
+            }
+        ),
+        "got {err:?}"
+    );
+
+    // Nothing was put on the wire.
+    socket.set_nonblocking(true).unwrap();
+    assert!(socket.recv_from(&mut [0u8; 1500]).is_err());
+}
+
+#[test]
+fn request_within_device_segment_limit_is_segmented() {
+    let object = ObjectIdentifier::new(ObjectType::AnalogValue, 7);
+    let (addr, device) = spawn_reassembling_device(4, 0);
+
+    test_client()
+        .write_property(
+            small_apdu_target(addr, Segmentation::Both).with_max_segments_accepted(16),
+            object,
+            PropertyIdentifier::PresentValue,
+            &large_value(),
+            None,
+        )
+        .expect("segmented write should be acknowledged");
+
+    let received = device.join().expect("device thread");
+    assert!(received.segments_seen <= 16);
+}
+
+#[test]
+fn resolve_target_reads_max_segments_accepted() {
+    let device_object = ObjectIdentifier::new(ObjectType::Device, 1234);
+    let addr = spawn_device(move |invoke_id, service_choice| {
+        assert_eq!(service_choice, ConfirmedServiceChoice::ReadProperty);
+        let response = ReadPropertyResponse::new(
+            device_object,
+            PropertyIdentifier::MaxSegmentsAccepted,
+            vec![PropertyValue::Unsigned(8)],
+        );
+        let mut service_data = Vec::new();
+        response.encode(&mut service_data).expect("encode response");
+        Apdu::ComplexAck {
+            segmented: false,
+            more_follows: false,
+            invoke_id,
+            sequence_number: None,
+            proposed_window_size: None,
+            service_choice: ConfirmedServiceChoice::ReadProperty,
+            service_data,
+        }
+    });
+
+    let target = test_client()
+        .resolve_target(&device_info(addr, Segmentation::Both))
+        .expect("resolve target");
+    assert_eq!(
+        target.capabilities,
+        Some(DeviceCapabilities {
+            max_apdu: 50,
+            segmentation: Segmentation::Both,
+            max_segments_accepted: Some(8),
+        })
+    );
+}
+
+#[test]
+fn resolve_target_leaves_limit_unknown_when_property_is_missing() {
+    // Error class 2 (property), code 32 (unknown-property).
+    let addr = spawn_device(|invoke_id, _service_choice| Apdu::Error {
+        invoke_id,
+        service_choice: ConfirmedServiceChoice::ReadProperty,
+        error_class: 2,
+        error_code: 32,
+    });
+
+    let info = device_info(addr, Segmentation::Receive);
+    let target = test_client().resolve_target(&info).expect("resolve target");
+    assert_eq!(target, info.target());
+}
+
+#[test]
+fn resolve_target_does_not_ask_a_device_that_cannot_receive_segments() {
+    let (socket, addr) = silent_device();
+
+    for segmentation in [Segmentation::NoSegmentation, Segmentation::Transmit] {
+        let info = device_info(addr, segmentation);
+        let target = test_client().resolve_target(&info).expect("resolve target");
+        assert_eq!(target, info.target());
+    }
+
+    socket.set_nonblocking(true).unwrap();
+    assert!(socket.recv_from(&mut [0u8; 1500]).is_err());
 }
 
 // ---------------------------------------------------------------------------
